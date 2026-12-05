@@ -4,3 +4,4 @@ venv/
 .venv/
 .DS_Store
 levels.json
+warns.json
