@@ -1,4 +1,6 @@
 import asyncio
+import html
+import aiohttp
 import discord
 import json
 import os
@@ -18,16 +20,16 @@ VERIFY_CHANNEL = "verify"        # name of your verify channel (for the welcome 
 AUTO_ROLE = "Member"             # role given after verifying
 STAFF_ROLE = "Staff"             # role that can see tickets
 TICKET_CATEGORY = "🎫 SUPPORT"   # category tickets go in
-LOG_CHANNEL = "mod-logs"         # where warns/kicks/bans/tickets get logged
+LOG_CHANNEL = "logs"         # where warns/kicks/bans/tickets get logged
 NO_XP_CHANNELS = ["bot-commands"]  # channels that give no XP (tickets are skipped too)
 MIN_XP_LENGTH = 5                # messages shorter than this give no XP
 
 # Optional: paste IDs here (right-click > Copy ID, needs Developer Mode on).
 # With an ID set, renaming the role/channel won't break anything. 0 = use the name above.
 STAFF_ROLE_ID = 0
-WELCOME_CHANNEL_ID = 0
-VERIFY_CHANNEL_ID = 0
-LOG_CHANNEL_ID = 0
+WELCOME_CHANNEL_ID = 1575831774221697024
+VERIFY_CHANNEL_ID = 1575836219525431386
+LOG_CHANNEL_ID = 1575501381702520832
 
 # colours used in every embed
 BLUE = discord.Color.from_rgb(88, 101, 242)
@@ -134,9 +136,9 @@ async def on_member_join(member):
 # ---------- HELP ----------
 HELP = {
     "🎮 General": [("game", "Link to our Roblox game"), ("rank", "Your level and XP"), ("leaderboard", "Top 10 members")],
-    "🕹️ Games": [("trivia", "Gaming trivia for XP"), ("obby", "Survive 5 jumps for XP"), ("rps", "Rock paper scissors vs the bot"), ("guess", "Guess the number 1-50")],
+    "🕹️ Games": [("trivia", "Endless trivia, pick any topic"), ("triviatop", "Best trivia streaks"), ("rps", "Rock paper scissors vs the bot"), ("guess", "Guess the number 1-50")],
     "🛡️ Moderation": [("warn", "Warn a member"), ("warnings", "See someone's warnings"), ("clearwarns", "Remove someone's warnings"),
-                      ("kick", "Kick a member"), ("ban", "Ban a member"), ("clear", "Delete messages")],
+                      ("kick", "Kick a member"), ("ban", "Ban a member"), ("clear", "Delete messages"), ("lock", "Lock this channel"), ("unlock", "Unlock this channel")],
     "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("ticketpanel", "Post the ticket button")],
 }
 
@@ -248,6 +250,38 @@ async def clear(ctx, amount: int):
         deleted = await ctx.channel.purge(limit=amount + 1)
         await ctx.send(embed=make_embed("🧹 Cleared", "Deleted " + str(len(deleted) - 1) + " messages.", GREEN), delete_after=3)
     await log(ctx.guild, "🧹 Clear", ctx.author.mention + " cleared messages in " + ctx.channel.mention)
+
+
+@bot.hybrid_command(description="Lock this channel so members can't talk")
+@commands.guild_only()
+@commands.has_permissions(manage_channels=True)
+async def lock(ctx, *, reason: str = "No reason"):
+    await set_lock(ctx, True, reason[:400])
+
+
+@bot.hybrid_command(description="Unlock this channel")
+@commands.guild_only()
+@commands.has_permissions(manage_channels=True)
+async def unlock(ctx):
+    await set_lock(ctx, False, "")
+
+
+async def set_lock(ctx, locked, reason):
+    everyone = ctx.guild.default_role
+    perms = ctx.channel.overwrites_for(everyone)
+    perms.send_messages = False if locked else None  # None = back to normal
+    perms.send_messages_in_threads = False if locked else None
+    perms.create_public_threads = False if locked else None
+    await ctx.channel.set_permissions(everyone, overwrite=perms, reason=str(ctx.author) + ": " + (reason or "unlock"))
+    staff = staff_role(ctx.guild)
+    if staff and locked:  # staff can still talk
+        await ctx.channel.set_permissions(staff, send_messages=True)
+    if locked:
+        embed = make_embed("🔒 Channel locked", "Only staff can talk here for now.\nReason: " + reason, RED)
+    else:
+        embed = make_embed("🔓 Channel unlocked", "Everyone can talk again.", GREEN)
+    await reply(ctx, embed)
+    await log(ctx.guild, embed.title, ctx.channel.mention + " by " + ctx.author.mention + ("\nReason: " + reason if locked else ""))
 
 
 # ---------- WARNINGS ----------
@@ -631,6 +665,7 @@ async def leaderboard(ctx):
 
 
 # ---------- GAMES ----------
+# Backup questions, used if the trivia website is down.
 TRIVIA = [
     ("What is Roblox's in-game currency called?", ["Robux", "Bloxcoins", "Tix", "Gems"], 0),
     ("What sound did Roblox characters famously make when they died?", ["Boom", "Oof", "Ouch", "Bonk"], 1),
@@ -647,93 +682,120 @@ TRIVIA = [
     ("What does 'GG' stand for?", ["Get Going", "Good Game", "Great Gamer", "Go Go"], 1),
     ("In Pokémon, what type is Pikachu?", ["Fire", "Water", "Electric", "Normal"], 2),
 ]
-GAME_XP = 30
+TRIVIA_XP = 10  # per correct answer
+TRIVIA_FILE = "trivia.json"
+TOPICS = {  # name -> Open Trivia DB category (None = any topic)
+    "Anything": None, "General Knowledge": 9, "Video Games": 15, "Science": 17, "Computers": 18,
+    "Maths": 19, "History": 23, "Geography": 22, "Sports": 21, "Movies": 11, "Music": 12,
+    "Anime": 31, "Animals": 27,
+}
+trivia_best = load_json(TRIVIA_FILE)  # {guild_id: {user_id: best_streak}}
 
 
-class TriviaView(discord.ui.View):
-    def __init__(self, player, answers, correct):
+async def fetch_questions(topic):
+    """Get 10 questions from opentdb.com. Falls back to the backup list."""
+    url = "https://opentdb.com/api.php?amount=10&type=multiple"
+    if TOPICS.get(topic):
+        url += "&category=" + str(TOPICS[topic])
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(url, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                data = await r.json()
+        out = []
+        for q in data.get("results", []):
+            answers = [html.unescape(a) for a in q["incorrect_answers"]]
+            correct = random.randint(0, 3)
+            answers.insert(correct, html.unescape(q["correct_answer"]))
+            out.append((html.unescape(q["question"]), answers, correct, q.get("difficulty", "")))
+        if out:
+            return out
+    except Exception as e:
+        print("Trivia API failed:", repr(e))
+    return [(q, a, c, "") for q, a, c in random.sample(TRIVIA, len(TRIVIA))]
+
+
+class TriviaGame(discord.ui.View):
+    def __init__(self, player, topic):
         super().__init__(timeout=20)
         self.player = player
-        self.correct = correct
+        self.topic = topic
+        self.streak = 0
+        self.queue = []
+        self.message = None
+
+    async def next_question(self):
+        if not self.queue:
+            self.queue = await fetch_questions(self.topic)
+        self.question, answers, self.correct, diff = self.queue.pop(0)
+        self.clear_items()
         for i, text in enumerate(answers):
-            button = discord.ui.Button(label=text, style=discord.ButtonStyle.blurple)
+            button = discord.ui.Button(label=text[:80], style=discord.ButtonStyle.blurple)
             button.callback = self.make_callback(i)
             self.add_item(button)
+        info = "📚 " + self.topic + ("  ·  " + diff.title() if diff else "") + "  ·  🔥 Streak: **" + str(self.streak) + "**"
+        return make_embed("🧠 Trivia", info + "\n\n**" + self.question + "**\n\n*20 seconds — one wrong answer ends it!*", GOLD)
 
     def make_callback(self, choice):
         async def callback(interaction):
             if interaction.user != self.player:
-                await interaction.response.send_message("This isn't your question! Use `/trivia`.", ephemeral=True)
+                await interaction.response.send_message("Not your game! Use `/trivia`.", ephemeral=True)
+                return
+            if choice == self.correct:
+                self.streak += 1
+                add_xp(interaction.guild, self.player, TRIVIA_XP)
+                await interaction.response.defer()
+                embed = await self.next_question()
+                await interaction.edit_original_response(embed=embed, view=self)
                 return
             for i, b in enumerate(self.children):
                 b.disabled = True
-                if i == self.correct:
-                    b.style = discord.ButtonStyle.green
-                elif i == choice:
-                    b.style = discord.ButtonStyle.red
-            if choice == self.correct:
-                add_xp(interaction.guild, self.player, GAME_XP)
-                embed = make_embed("✅ Correct!", "+" + str(GAME_XP) + " XP", GREEN)
-            else:
-                embed = make_embed("❌ Wrong!", "Better luck next time.", RED)
-            self.stop()
-            await interaction.response.edit_message(embed=embed, view=self)
+                b.style = discord.ButtonStyle.green if i == self.correct else (discord.ButtonStyle.red if i == choice else discord.ButtonStyle.grey)
+            await interaction.response.edit_message(embed=self.end_embed("❌ Wrong!"), view=self)
         return callback
 
+    def end_embed(self, title):
+        self.stop()
+        g = trivia_best.setdefault(str(self.player.guild.id), {})
+        old = g.get(str(self.player.id), 0)
+        text = "Final streak: **" + str(self.streak) + "** (+" + str(self.streak * TRIVIA_XP) + " XP)"
+        if self.streak > old:
+            g[str(self.player.id)] = self.streak
+            save_json(TRIVIA_FILE, trivia_best)
+            text += "\n🏅 **New personal best!**"
+        else:
+            text += "\nYour best: **" + str(old) + "**"
+        return make_embed(title, text, RED)
 
-@bot.hybrid_command(description="Answer a gaming trivia question for XP")
+    async def on_timeout(self):
+        for b in self.children:
+            b.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(embed=self.end_embed("⏰ Time's up!"), view=self)
+            except discord.HTTPException:
+                pass
+
+
+@bot.hybrid_command(description="Endless trivia: keep going until you get one wrong")
 @commands.guild_only()
-async def trivia(ctx):
-    question, answers, correct = random.choice(TRIVIA)
-    await ctx.send(embed=make_embed("🧠 Gaming Trivia", question + "\n\n*20 seconds to answer!*", GOLD), view=TriviaView(ctx.author, answers, correct))
+@discord.app_commands.choices(topic=[discord.app_commands.Choice(name=t, value=t) for t in TOPICS])
+async def trivia(ctx, topic: str = "Anything"):
+    if topic not in TOPICS:
+        topic = "Anything"
+    await ctx.defer()
+    game = TriviaGame(ctx.author, topic)
+    embed = await game.next_question()
+    game.message = await ctx.send(embed=embed, view=game)
 
 
-class ObbyView(discord.ui.View):
-    STAGES = 5
-
-    def __init__(self, player):
-        super().__init__(timeout=30)
-        self.player = player
-        self.stage = 1
-        for label, emoji in (("Left", "⬅️"), ("Middle", "⬆️"), ("Right", "➡️")):
-            button = discord.ui.Button(label=label, emoji=emoji, style=discord.ButtonStyle.grey)
-            button.callback = self.jump
-            self.add_item(button)
-
-    def screen(self, text=""):
-        track = "🟩" * (self.stage - 1) + "🧍" + "⬜" * (self.STAGES - self.stage) + "🏁"
-        return make_embed("🏃 Obby Run — Stage " + str(self.stage) + "/" + str(self.STAGES),
-                          track + "\n\n" + (text or "One of the 3 platforms is fake. Pick where to jump!"), BLUE)
-
-    async def jump(self, interaction):
-        if interaction.user != self.player:
-            await interaction.response.send_message("This isn't your obby! Use `/obby`.", ephemeral=True)
-            return
-        if random.randint(1, 3) == 1:  # 1 in 3 chance the platform was fake
-            for b in self.children:
-                b.disabled = True
-            self.stop()
-            embed = make_embed("💀 Oof!", "You fell on stage " + str(self.stage) + ". Try again with `/obby`.", RED)
-            await interaction.response.edit_message(embed=embed, view=self)
-            return
-        if self.stage == self.STAGES:
-            for b in self.children:
-                b.disabled = True
-            self.stop()
-            reward = GAME_XP * 3
-            add_xp(interaction.guild, self.player, reward)
-            embed = make_embed("🏆 You beat the obby!", "+" + str(reward) + " XP", GREEN)
-            await interaction.response.edit_message(embed=embed, view=self)
-            return
-        self.stage += 1
-        await interaction.response.edit_message(embed=self.screen("✅ Safe! Keep going..."), view=self)
-
-
-@bot.hybrid_command(description="Run a 5-stage obby, win XP if you finish")
+@bot.hybrid_command(description="Best trivia streaks in this server")
 @commands.guild_only()
-async def obby(ctx):
-    view = ObbyView(ctx.author)
-    await ctx.send(embed=view.screen(), view=view)
+async def triviatop(ctx):
+    scores = trivia_best.get(str(ctx.guild.id), {})
+    top = sorted(((u, s) for u, s in scores.items() if ctx.guild.get_member(int(u))), key=lambda x: x[1], reverse=True)[:10]
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [(medals[i] if i < 3 else "**" + str(i + 1) + ".**") + " <@" + u + "> — 🔥 " + str(s) for i, (u, s) in enumerate(top)]
+    await reply(ctx, make_embed("🧠 Trivia Leaderboard", "\n".join(lines) or "No streaks yet. Try `/trivia`!", GOLD))
 
 
 class RPSView(discord.ui.View):
