@@ -850,6 +850,7 @@ class TriviaGame(discord.ui.View):
         if not self.queue:
             return None
         self.question, answers, self.correct, diff = self.queue.pop(0)
+        self.qnum = getattr(self, "qnum", 0) + 1  # stops a double-click counting twice
         self.clear_items()
         for i, text in enumerate(answers):
             button = discord.ui.Button(label=text[:80], style=discord.ButtonStyle.blurple)
@@ -859,10 +860,16 @@ class TriviaGame(discord.ui.View):
         return make_embed("🧠 Trivia", info + "\n\n**" + self.question + "**\n\n*20 seconds — one wrong answer ends it!*", GOLD)
 
     def make_callback(self, choice):
+        q = self.qnum
+
         async def callback(interaction):
             if interaction.user != self.player:
                 await interaction.response.send_message("Not your game! Use `/trivia`.", ephemeral=True)
                 return
+            if q != self.qnum or self.is_finished():  # old button / double-click
+                await interaction.response.defer()
+                return
+            self.qnum += 1  # lock this question
             if choice == self.correct:
                 self.streak += 1
                 given, up = game_xp(interaction.guild, self.player, TRIVIA_XP)
@@ -954,6 +961,10 @@ class RPSView(discord.ui.View):
             if interaction.user != self.player:
                 await interaction.response.send_message("Not your game! Use `/rps`.", ephemeral=True)
                 return
+            if self.is_finished():  # double-click: already played
+                await interaction.response.defer()
+                return
+            self.stop()
             bot_pick = random.choice(["Rock", "Paper", "Scissors"])
             beats = {"Rock": "Scissors", "Paper": "Rock", "Scissors": "Paper"}
             text = "You: **" + pick + "** · Me: **" + bot_pick + "**\n\n"
