@@ -206,7 +206,7 @@ HELP = {
                       ("timeout", "Timeout a member"), ("untimeout", "Remove a member's timeout"),
                       ("kick", "Kick a member"), ("ban", "Ban a member"), ("clear", "Delete messages"), ("lock", "Lock this channel"), ("unlock", "Unlock this channel")],
     "🎫 Tickets (Staff)": [("add", "Add a member to this ticket"), ("remove", "Remove a member from this ticket")],
-    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("ticketpanel", "Post the ticket button")],
+    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules")],
 }
 
 
@@ -233,6 +233,7 @@ async def help(ctx):
 @bot.hybrid_command(description="Check the bot is online (admin)")
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
 async def ping(ctx):
     ms = round(bot.latency * 1000)
     await reply(ctx, make_embed("🟢 Online", "Bot is running. Latency: **" + str(ms) + " ms**", GREEN), private=True)
@@ -316,6 +317,7 @@ def can_punish(ctx, member):
 @bot.hybrid_command(description="Kick a member")
 @commands.guild_only()
 @commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
 async def kick(ctx, member: discord.Member, *, reason: str = "No reason"):
     reason = reason[:400]  # Discord limit is 512
     problem = can_punish(ctx, member)
@@ -340,6 +342,7 @@ async def kick(ctx, member: discord.Member, *, reason: str = "No reason"):
 @bot.hybrid_command(description="Ban a member")
 @commands.guild_only()
 @commands.has_permissions(ban_members=True)
+@discord.app_commands.default_permissions(ban_members=True)
 async def ban(ctx, member: discord.Member, *, reason: str = "No reason"):
     reason = reason[:400]  # Discord limit is 512
     problem = can_punish(ctx, member)
@@ -364,6 +367,7 @@ async def ban(ctx, member: discord.Member, *, reason: str = "No reason"):
 @bot.hybrid_command(description="Timeout a member so they can't talk (in minutes)")
 @commands.guild_only()
 @commands.has_permissions(moderate_members=True)
+@discord.app_commands.default_permissions(moderate_members=True)
 async def timeout(ctx, member: discord.Member, minutes: int, *, reason: str = "No reason"):
     reason = reason[:400]
     if minutes < 1 or minutes > 40320:
@@ -399,6 +403,7 @@ async def timeout(ctx, member: discord.Member, minutes: int, *, reason: str = "N
 @bot.hybrid_command(description="Remove a timeout from a member")
 @commands.guild_only()
 @commands.has_permissions(moderate_members=True)
+@discord.app_commands.default_permissions(moderate_members=True)
 async def untimeout(ctx, member: discord.Member, *, reason: str = "No reason"):
     reason = reason[:400]
     if not member.is_timed_out():
@@ -421,6 +426,7 @@ async def untimeout(ctx, member: discord.Member, *, reason: str = "No reason"):
 @bot.hybrid_command(description="Delete messages (1-100)")
 @commands.guild_only()
 @commands.has_permissions(manage_messages=True)
+@discord.app_commands.default_permissions(manage_messages=True)
 async def clear(ctx, amount: int):
     if amount < 1 or amount > 100:
         await reply(ctx, make_embed("❌ Invalid amount", "Pick a number from 1 to 100.", RED), private=True)
@@ -455,6 +461,7 @@ locks = load_json(LOCK_FILE)  # {channel_id: {"send": ..., "threads": ..., "crea
 @bot.hybrid_command(description="Lock this channel so members can't talk")
 @commands.guild_only()
 @commands.has_permissions(manage_channels=True)
+@discord.app_commands.default_permissions(manage_channels=True)
 async def lock(ctx, *, reason: str = "No reason"):
     await set_lock(ctx, True, reason[:400])
 
@@ -462,6 +469,7 @@ async def lock(ctx, *, reason: str = "No reason"):
 @bot.hybrid_command(description="Unlock this channel")
 @commands.guild_only()
 @commands.has_permissions(manage_channels=True)
+@discord.app_commands.default_permissions(manage_channels=True)
 async def unlock(ctx):
     await set_lock(ctx, False, "")
 
@@ -579,6 +587,7 @@ def warn_line(i, w):
 @bot.hybrid_command(description="Warn a member")
 @commands.guild_only()
 @commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
 async def warn(ctx, member: discord.Member, *, reason: str = "No reason"):
     reason = reason[:400]
     problem = can_punish(ctx, member)
@@ -602,6 +611,7 @@ async def warn(ctx, member: discord.Member, *, reason: str = "No reason"):
 @bot.hybrid_command(description="See a member's warnings")
 @commands.guild_only()
 @commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
 async def warnings(ctx, member: discord.Member):
     good = [w for w in user_warn_list(ctx.guild.id, member.id) if isinstance(w, dict)]
     total = len(good)
@@ -624,6 +634,7 @@ async def warnings(ctx, member: discord.Member):
 @bot.hybrid_command(description="Delete one warning by its number")
 @commands.guild_only()
 @commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
 async def delwarn(ctx, member: discord.Member, number: int):
     user_warns = user_warn_list(ctx.guild.id, member.id)
     good_indices = [idx for idx, w in enumerate(user_warns) if isinstance(w, dict)]
@@ -640,6 +651,7 @@ async def delwarn(ctx, member: discord.Member, number: int):
 @bot.hybrid_command(description="Remove all of a member's warnings")
 @commands.guild_only()
 @commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
 async def clearwarns(ctx, member: discord.Member):
     g = warns.get(str(ctx.guild.id))
     if isinstance(g, dict):
@@ -687,6 +699,7 @@ class VerifyView(discord.ui.View):
 @bot.hybrid_command(description="Post the verify button (admin)")
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
 async def verifypanel(ctx):
     if ctx.interaction:
         await ctx.defer(ephemeral=True)
@@ -1034,6 +1047,7 @@ async def remove(ctx, member: discord.Member):
 @bot.hybrid_command(description="Post the ticket button (admin)")
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
 async def ticketpanel(ctx):
     if ctx.interaction:
         await ctx.defer(ephemeral=True)
@@ -1050,6 +1064,84 @@ async def ticketpanel(ctx):
         return
     if ctx.interaction:
         await ctx.send("Panel posted.", ephemeral=True)
+
+
+# ---------- RULES ----------
+LINE = "━━━━━━━━━━━━━━━━━━━━"
+RULES_PAGES = [
+    ("📜 SERVER RULES",
+     LINE + "\n**WELCOME TO OUR COMMUNITY!**\n"
+     "Please read and follow the rules below to ensure a safe and enjoyable environment for everyone.\n\n"
+     "**01 ・ 🤝 RESPECT EVERYONE**\n"
+     "- Treat all members respectfully.\n"
+     "- No harassment, bullying, discrimination or personal attacks.\n"
+     "- Avoid unnecessary arguments and drama.\n\n"
+     "**02 ・ 🚫 NO SPAM**\n"
+     "- No message flooding, excessive mentions or emoji spam.\n"
+     "- No unsolicited advertisements or self-promotion.\n"
+     "- Keep voice channels free of disruption.\n\n"
+     "**03 ・ 🔞 APPROPRIATE CONTENT**\n"
+     "- No NSFW, explicit or disturbing content.\n"
+     "- Keep usernames, avatars and statuses appropriate.\n\n"
+     "*Please read the remaining rules below.*"),
+    ("🔐 COMMUNITY GUIDELINES",
+     LINE + "\n**04 ・ 🔒 PRIVACY & SECURITY**\n"
+     "- Never share personal information without consent.\n"
+     "- No doxxing, phishing, scams or malicious links.\n"
+     "- Do not share private staff or development discussions.\n\n"
+     "**05 ・ 📢 CHANNEL ETIQUETTE**\n"
+     "- Use channels for their intended purposes.\n"
+     "- Read channel descriptions before posting.\n"
+     "- Keep discussions relevant.\n\n"
+     "**06 ・ 🎮 GAME INTEGRITY**\n"
+     "- No promoting cheats, exploits or malicious scripts.\n"
+     "- Report bugs and exploits to the development team.\n"
+     "- Do not abuse glitches or spread fake development information.\n\n"
+     "*Staff guidelines and enforcement follow below.*"),
+    ("🛡️ STAFF & ENFORCEMENT",
+     LINE + "\n**07 ・ 🛡️ RESPECT STAFF**\n"
+     "- Follow reasonable instructions from staff.\n"
+     "- No impersonating staff or team members.\n"
+     "- Disputes regarding moderation should be handled respectfully.\n\n"
+     "**08 ・ ⚠️ NO MALICIOUS ACTIVITY**\n"
+     "- No raid attempts or attempts to disrupt the server.\n"
+     "- No exploiting bots or Discord vulnerabilities.\n\n"
+     "**09 ・ 📌 DISCORD GUIDELINES**\n"
+     "- Follow Discord's Terms of Service and Community Guidelines.\n\n"
+     "**10 ・ ⚖️ RULE ENFORCEMENT**\n"
+     "- Violations may result in warnings, mutes, kicks or bans.\n"
+     "- Punishment evasion may result in further action.\n"
+     "- Staff reserve the right to handle situations not explicitly covered above.\n\n"
+     "**Thank you for being part of our community! ❤️**\n"
+     "By participating in this server, you agree to follow these rules."),
+]
+
+
+def rules_embeds():
+    out = []
+    for title, text in RULES_PAGES:
+        e = discord.Embed(title=title, description=text, color=BLUE, timestamp=discord.utils.utcnow())
+        e.set_footer(text="Hero Rush · Rules")
+        out.append(e)
+    return out
+
+
+@bot.hybrid_command(description="Post the server rules (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def rules(ctx):
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
+    await remove_old_panel(ctx.channel, RULES_PAGES[0][0])
+    try:
+        await ctx.channel.send(embeds=rules_embeds())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Couldn't post", "I need **Send Messages** and **Embed Links** in this channel.", RED), private=True)
+        return
+    if ctx.interaction:
+        await ctx.send("Rules posted.", ephemeral=True)
+
 
 
 # ---------- LEVELS / XP ----------
