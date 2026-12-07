@@ -7,7 +7,7 @@ os.chdir(tempfile.mkdtemp())  # never touch the real data files
 import bot  # noqa: E402
 import discord  # noqa: E402
 
-assert len(bot.bot.tree.get_commands()) == 24
+assert len(bot.bot.tree.get_commands()) == 25
 
 # safe saves + backup + corrupt restore
 assert bot.save_json("x.json", {"a": 1}) and bot.save_json("x.json", {"a": 2})
@@ -39,6 +39,9 @@ open(old, "w").close()
 os.utime(old, (0, 0))
 assert bot.backup_transcript("ticket-1", b"hi") and not os.path.exists(old)
 
+# level role milestones
+assert bot.level_role_name(4) is None and bot.level_role_name(5) == "Rookie 🌱"
+assert bot.level_role_name(49) == "Hero ⚡" and bot.level_role_name(150) == "Immortal 🌌"
 print("all tests passed")
 
 # chat XP saves are batched; level-ups save at once

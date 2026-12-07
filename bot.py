@@ -28,7 +28,7 @@ GAME_READY = "YOUR_GAME_ID" not in GAME_LINK  # link hidden until the real one i
 WELCOME_CHANNEL = "bot-test"     # name of your welcome channel
 VERIFY_CHANNEL = "verify"        # name of your verify channel (for the welcome message link)
 AUTO_ROLE = "Member"             # role given after verifying
-STAFF_ROLE = "Staff"             # role that can see tickets
+STAFF_ROLE = "Staff Team 🎖️"     # role that can see tickets
 TICKET_CATEGORY = "🎫 SUPPORT"   # category tickets go in
 LOG_CHANNEL = "logs"             # where warns/kicks/bans/tickets get logged
 NO_XP_CHANNELS = ["bot-commands"]  # channels that give no XP (tickets are skipped too)
@@ -315,7 +315,7 @@ HELP = {
                       ("timeout", "Timeout a member"), ("untimeout", "Remove a member's timeout"),
                       ("kick", "Kick a member"), ("ban", "Ban a member"), ("clear", "Delete messages"), ("lock", "Lock this channel"), ("unlock", "Unlock this channel")],
     "🎫 Tickets (Staff)": [("add", "Add a member to this ticket"), ("remove", "Remove a member from this ticket")],
-    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules")],
+    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("rolespanel", "Post the ping-role buttons"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules")],
 }
 
 
@@ -895,6 +895,54 @@ async def verifypanel(ctx):
     await remove_old_panel(ctx.channel, embed.title)
     try:
         await ctx.channel.send(embed=embed, view=VerifyView())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
+        return
+    if ctx.interaction:
+        await ctx.send("Panel posted.", ephemeral=True)
+
+
+# ---------- PING ROLES ----------
+PING_ROLES = {"pingrole:ann": "Announcements 📢", "pingrole:upd": "Updates 🛠️", "pingrole:evt": "Events 🎉"}
+
+
+class PingRolesView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+        for cid, name in PING_ROLES.items():
+            button = discord.ui.Button(label=name, style=discord.ButtonStyle.blurple, custom_id=cid)
+            button.callback = self.toggle
+            self.add_item(button)
+
+    async def toggle(self, interaction):
+        name = PING_ROLES[interaction.data["custom_id"]]
+        role = discord.utils.get(interaction.guild.roles, name=name)
+        if role is None:
+            await tell(interaction, "The " + name + " role doesn't exist. Tell an admin.")
+            return
+        has = role in interaction.user.roles
+        try:
+            if has:
+                await interaction.user.remove_roles(role, reason="Ping role button")
+            else:
+                await interaction.user.add_roles(role, reason="Ping role button")
+        except discord.Forbidden:
+            await tell(interaction, "My role is below " + name + ". Tell an admin to move my role higher.")
+            return
+        await interaction.response.send_message(embed=make_embed("🔔 Ping roles", ("Removed " if has else "Added ") + name, GREEN), ephemeral=True)
+
+
+@bot.hybrid_command(description="Post the ping-role buttons (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def rolespanel(ctx):
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
+    embed = make_embed("🔔 Ping roles", "Click a button to get or remove pings.\n\n📢 **Announcements** — big news\n🛠️ **Updates** — game updates\n🎉 **Events** — events and giveaways", GOLD)
+    await remove_old_panel(ctx.channel, embed.title)
+    try:
+        await ctx.channel.send(embed=embed, view=PingRolesView())
     except discord.HTTPException:
         await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
         return
@@ -1506,6 +1554,32 @@ async def announce_level(channel, member, new_level):
         await channel.send(embed=embed)
     except discord.HTTPException:
         pass
+    asyncio.create_task(give_level_role(member, new_level))  # don't slow button replies
+
+
+# level -> role name (must match the Discord role names exactly)
+LEVEL_ROLES = {5: "Rookie 🌱", 10: "Sidekick 🦸", 25: "Hero ⚡", 50: "Legend 🔥", 75: "Mythic 👑", 100: "Immortal 🌌"}
+
+
+def level_role_name(level):
+    reached = [lvl for lvl in LEVEL_ROLES if lvl <= level]
+    return LEVEL_ROLES[max(reached)] if reached else None
+
+
+async def give_level_role(member, level):
+    """Give the highest level role reached and remove lower ones."""
+    name = level_role_name(level)
+    role = name and discord.utils.get(member.guild.roles, name=name)
+    if not role:
+        return
+    old = [r for r in member.roles if r.name in LEVEL_ROLES.values() and r != role]
+    try:
+        if role not in member.roles:
+            await member.add_roles(role, reason="Level " + str(level))
+        if old:
+            await member.remove_roles(*old, reason="New level role")
+    except discord.HTTPException:
+        print("WARNING: can't give level role", name, "- move my role above the level roles")
 
 
 def xp_text(given, wanted):
@@ -1936,6 +2010,7 @@ async def setup_hook():
     bot.add_view(VerifyView())
     bot.add_view(TicketView())
     bot.add_view(CloseView())
+    bot.add_view(PingRolesView())
     if not slash_commands:
         slash_commands.extend(bot.tree.get_commands())
         # remove old global copies so commands don't show twice
