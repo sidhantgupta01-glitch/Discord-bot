@@ -1205,7 +1205,7 @@ def add_xp(guild, member, amount, chat=False):
     return up
 
 
-GAME_XP_LIMIT = 200   # max XP from games per player...
+GAME_XP_LIMIT = 150   # max XP from games per player...
 GAME_XP_WINDOW = 3600  # ...per hour (stops farming)
 
 
