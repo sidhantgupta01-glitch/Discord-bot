@@ -201,7 +201,7 @@ async def on_member_join(member):
 # ---------- HELP ----------
 HELP = {
     "🎮 General": [("game", "Link to our Roblox game"), ("rank", "Your level and XP"), ("leaderboard", "Top 10 members")],
-    "🕹️ Games": [("trivia", "Endless trivia, pick any topic"), ("triviatop", "Best trivia streaks"), ("rps", "Rock paper scissors vs the bot"), ("guess", "Guess the number 1-50")],
+    "🕹️ Games": [("trivia", "Endless trivia, pick any topic"), ("triviatop", "Best trivia streaks"), ("guess", "Guess the number 1-50")],
     "🛡️ Moderation": [("warn", "Warn a member"), ("warnings", "See someone's warnings"), ("delwarn", "Delete one warning by number"), ("clearwarns", "Remove all of someone's warnings"),
                       ("timeout", "Timeout a member"), ("untimeout", "Remove a member's timeout"),
                       ("kick", "Kick a member"), ("ban", "Ban a member"), ("clear", "Delete messages"), ("lock", "Lock this channel"), ("unlock", "Unlock this channel")],
@@ -1536,46 +1536,6 @@ async def triviatop(ctx):
     await reply(ctx, make_embed("🧠 Trivia Leaderboard", "\n".join(lines) or "No streaks yet. Try `/trivia`!", GOLD))
 
 
-class RPSView(discord.ui.View):
-    def __init__(self, player):
-        super().__init__(timeout=30)
-        self.player = player
-        self.message = None
-        for name, emoji in (("Rock", "🪨"), ("Paper", "📄"), ("Scissors", "✂️")):
-            button = discord.ui.Button(label=name, emoji=emoji, style=discord.ButtonStyle.blurple)
-            button.callback = self.make_callback(name)
-            self.add_item(button)
-
-    def make_callback(self, pick):
-        async def callback(interaction):
-            if interaction.user != self.player:
-                await interaction.response.send_message("Not your game! Use `/rps`.", ephemeral=True)
-                return
-            if self.is_finished():  # double-click: already played
-                await interaction.response.defer()
-                return
-            self.stop()
-            bot_pick = random.choice(["Rock", "Paper", "Scissors"])
-            beats = {"Rock": "Scissors", "Paper": "Rock", "Scissors": "Paper"}
-            text = "You: **" + pick + "** · Me: **" + bot_pick + "**\n\n"
-            up = None
-            if pick == bot_pick:
-                embed = make_embed("🤝 Draw!", text + "Try again?", BLUE)
-            elif beats[pick] == bot_pick:
-                given, up = game_xp(interaction.guild, self.player, 15)
-                embed = make_embed("🏆 You win!", text + xp_text(given, 15), GREEN)
-            else:
-                embed = make_embed("😈 I win!", text + "Better luck next time.", RED)
-            for b in self.children:
-                b.disabled = True
-            await interaction.response.edit_message(embed=embed, view=self)
-            await announce_level(interaction.channel, self.player, up)
-        return callback
-
-    async def on_timeout(self):
-        await disable_on_timeout(self, "✊ Rock Paper Scissors", "⏰ Time's up — no pick made.")
-
-
 async def disable_on_timeout(view, title, text):
     for b in view.children:
         b.disabled = True
@@ -1584,13 +1544,6 @@ async def disable_on_timeout(view, title, text):
             await view.message.edit(embed=make_embed(title, text, BLUE), view=view)
         except discord.HTTPException:
             pass
-
-
-@bot.hybrid_command(description="Play rock paper scissors against the bot")
-@commands.guild_only()
-async def rps(ctx):
-    view = RPSView(ctx.author)
-    view.message = await ctx.send(embed=make_embed("✊ Rock Paper Scissors", "Pick one!", BLUE), view=view)
 
 
 class GuessModal(discord.ui.Modal, title="Guess the number"):
