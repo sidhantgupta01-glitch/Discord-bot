@@ -29,6 +29,8 @@ assert po.send_messages is True and po.create_public_threads is None
 assert bot.scam_reason("free robux at robiox.com/login")
 assert bot.scam_reason("https://discord-nitro.gift/x")
 assert not bot.scam_reason("play on roblox.com")
+assert bot.scam_reason("[roblox.com/login](https://evil.tld/x)") == "masked fake link"
+assert not bot.scam_reason("[roblox](https://www.roblox.com/games/1)")
 
 # old transcripts get cleaned
 os.makedirs(bot.TRANSCRIPT_DIR)

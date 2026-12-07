@@ -384,6 +384,8 @@ def is_safe_domain(host):
 
 BARE_HOST_RE = re.compile(r"(?<![\w@.-])((?:[a-z0-9-]+\.)+[a-z]{2,})(?![\w-])", re.IGNORECASE)
 
+MASKED_LINK_RE = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
+
 
 def scam_reason(content):
     """Returns a short reason string if the message looks like a scam/phishing link, else None."""
@@ -392,6 +394,11 @@ def scam_reason(content):
         host = host.lower()
         if not is_safe_domain(host) and any(tok in host for tok in SCAM_HOST_TOKENS):
             return "suspicious scam domain (`" + host.replace(".", "[.]") + "`)"
+    # masked links: [roblox.com/login](https://evil.site)
+    for label, target in MASKED_LINK_RE.findall(content):
+        host = (urllib.parse.urlparse(target).hostname or "").lower().rstrip(".")
+        if any(k in label.lower() for k in ("roblox", "discord")) and not is_safe_domain(host):
+            return "masked fake link"
     urls = URL_RE.findall(content)
     if not urls:
         return None
@@ -796,6 +803,10 @@ async def warnings(ctx, member: discord.Member):
 @commands.has_permissions(kick_members=True)
 @discord.app_commands.default_permissions(kick_members=True)
 async def delwarn(ctx, member: discord.Member, number: int):
+    problem = can_punish(ctx, member)
+    if problem:
+        await reply(ctx, make_embed("❌ Can't do that", problem, RED), private=True)
+        return
     user_warns = user_warn_list(ctx.guild.id, member.id)
     good_indices = [idx for idx, w in enumerate(user_warns) if isinstance(w, dict)]
     if number < 1 or number > len(good_indices):
@@ -817,6 +828,10 @@ async def delwarn(ctx, member: discord.Member, number: int):
 @commands.has_permissions(kick_members=True)
 @discord.app_commands.default_permissions(kick_members=True)
 async def clearwarns(ctx, member: discord.Member):
+    problem = can_punish(ctx, member)
+    if problem:
+        await reply(ctx, make_embed("❌ Can't do that", problem, RED), private=True)
+        return
     g = warns.get(str(ctx.guild.id))
     old = g.pop(str(member.id), None) if isinstance(g, dict) else None
     if not save_json(WARN_FILE, warns):
@@ -1133,7 +1148,7 @@ async def create_ticket(interaction, guild, user, category_key, roblox_user, det
     # only the user, staff, and the bot can see the channel
     perms = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True),
+        user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True, create_public_threads=False, create_private_threads=False),  # threads aren't in transcripts
         staff: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
         guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True),
     }
@@ -1699,6 +1714,7 @@ class TriviaGame(SafeView):
         self.message = None
         self.xp = 0
         self.wanted = 0
+        self.ended = False  # discord marks the view finished before on_timeout runs
 
     async def next_question(self):
         """Returns the question embed, or None if no questions could be loaded."""
@@ -1735,7 +1751,7 @@ class TriviaGame(SafeView):
                 await interaction.response.defer()
                 await announce_level(interaction.channel, self.player, up)
                 embed = await self.next_question()
-                if self.is_finished():  # timed out while fetching next batch
+                if self.ended or self.is_finished():  # timed out while fetching; on_timeout shows the end
                     return
                 if embed is None:  # trivia site down mid-game
                     for b in self.children:
@@ -1753,6 +1769,7 @@ class TriviaGame(SafeView):
         return callback
 
     def end_embed(self, title):
+        self.ended = True
         self.stop()
         g = trivia_best.get(str(self.player.guild.id))
         if not isinstance(g, dict):
@@ -1771,7 +1788,7 @@ class TriviaGame(SafeView):
         return make_embed(title, text, RED)
 
     async def on_timeout(self):
-        if self.is_finished():
+        if self.ended:
             return
         for b in self.children:
             b.disabled = True
