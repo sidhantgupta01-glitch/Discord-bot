@@ -6,3 +6,7 @@ venv/
 levels.json
 warns.json
 trivia.json
+locks.json
+transcripts/
+*.bak
+*.corrupt-*

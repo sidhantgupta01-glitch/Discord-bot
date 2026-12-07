@@ -7,6 +7,8 @@ import logging
 import os
 import random
 import re
+import shutil
+import signal
 import tempfile
 import time
 import traceback
@@ -22,6 +24,7 @@ load_dotenv()  # reads .env if it exists (local testing only)
 # ---------- SETTINGS ----------
 TOKEN = os.getenv("TOKEN")  # set in .env locally, or in the host's settings
 GAME_LINK = "https://www.roblox.com/games/YOUR_GAME_ID"
+GAME_READY = "YOUR_GAME_ID" not in GAME_LINK  # link hidden until the real one is pasted above
 WELCOME_CHANNEL = "bot-test"     # name of your welcome channel
 VERIFY_CHANNEL = "verify"        # name of your verify channel (for the welcome message link)
 AUTO_ROLE = "Member"             # role given after verifying
@@ -56,11 +59,16 @@ intents.message_content = True
 
 class HeroBot(commands.Bot):
     async def setup_hook(self):
+        try:  # hosts stop bots with SIGTERM; shut down cleanly so batched XP gets saved
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, lambda: setattr(self, "_close_task", asyncio.create_task(self.close())))
+        except (NotImplementedError, RuntimeError):
+            pass  # Windows
         await setup_hook()
 
     async def close(self):
         if http_session and not http_session.closed:
             await http_session.close()
+        save_levels()  # chat XP saves are batched, so write the last ones
         await super().close()
 
 
@@ -116,11 +124,7 @@ def save_json(path, data):
             f.flush()
             os.fsync(f.fileno())
         if os.path.exists(path):
-            try:
-                _read_dict(path)  # only back up a file that is itself valid
-                os.replace(path, path + ".bak")
-            except (OSError, ValueError):
-                pass
+            shutil.copy2(path, path + ".bak")  # copy, not move: the real file never goes missing mid-save
         os.replace(tmp, path)
         return True
     except (OSError, TypeError, ValueError) as e:
@@ -291,8 +295,8 @@ async def on_member_join(member):
     embed = make_embed(
         "👋 Welcome to " + member.guild.name + "!",
         "Hey " + member.mention + ", glad you're here!\n\n"
-        "✅ **Step 1:** Verify in " + verify_text + "\n"
-        "🎮 **Step 2:** [Play the game](" + GAME_LINK + ")",
+        "✅ **Step 1:** Verify in " + verify_text
+        + ("\n🎮 **Step 2:** [Play the game](" + GAME_LINK + ")" if GAME_READY else ""),
         GREEN,
     )
     embed.set_thumbnail(url=member.display_avatar.url)
@@ -346,6 +350,9 @@ async def ping(ctx):
 
 @bot.hybrid_command(description="Get the link to our Roblox game")
 async def game(ctx):
+    if not GAME_READY:
+        await ctx.send(embed=make_embed("🎮 Coming soon", "The game isn't out yet. Stay tuned for the launch!", GOLD))
+        return
     view = discord.ui.View()
     view.add_item(discord.ui.Button(label="Play now", emoji="🎮", url=GAME_LINK))
     await ctx.send(embed=make_embed("🎮 Play the game", "Click the button to jump in!", GREEN), view=view)
@@ -933,6 +940,7 @@ NO_CLOSE = "Only the ticket creator, Staff or an admin can close this."
 
 
 TRANSCRIPT_DIR = "transcripts"  # local backup copy of every transcript
+TRANSCRIPT_DAYS = 30  # local copies older than this are deleted (the log channel keeps the real one)
 
 
 async def build_transcript(channel, closed_by):
@@ -975,10 +983,18 @@ def backup_transcript(name, data):
         path = os.path.join(TRANSCRIPT_DIR, name + "-" + str(int(time.time())) + ".txt")
         with open(path, "wb") as f:
             f.write(data)
-        return path
     except OSError as e:
         print("WARNING: couldn't back up transcript -", repr(e))
         return None
+    cutoff = time.time() - TRANSCRIPT_DAYS * 86400
+    for old in os.listdir(TRANSCRIPT_DIR):
+        old = os.path.join(TRANSCRIPT_DIR, old)
+        try:
+            if old.endswith(".txt") and os.path.getmtime(old) < cutoff:
+                os.remove(old)
+        except OSError:
+            pass  # e.g. two tickets closing at once both deleting the same file
+    return path
 
 
 class ConfirmCloseView(SafeView):
@@ -1422,9 +1438,18 @@ def xp_needed(level):
     return (level + 1) * 100  # level 0->1 = 100 XP, 1->2 = 200 XP, ...
 
 
+XP_SAVE_EVERY = 30  # seconds; chat XP is saved at most this often (game XP saves at once)
+last_xp_save = 0
+
+
+def xp_row(guild, member):
+    return levels.setdefault(str(guild.id), {}).setdefault(str(member.id), {"xp": 0, "level": 0, "last": 0})
+
+
 def add_xp(guild, member, amount, chat=False):
     """Give XP. Returns the new level if they levelled up, else None."""
-    data = levels.setdefault(str(guild.id), {}).setdefault(str(member.id), {"xp": 0, "level": 0, "last": 0})
+    global last_xp_save
+    data = xp_row(guild, member)
     data["xp"] += amount
     if chat:
         data["last"] = time.time()  # saved to file, so the cooldown survives restarts
@@ -1433,7 +1458,10 @@ def add_xp(guild, member, amount, chat=False):
         data["xp"] -= xp_needed(data["level"])
         data["level"] += 1
         up = data["level"]
-    save_levels()
+    # shortcut: a crash or kill -9 (not a normal restart/stop) can lose up to XP_SAVE_EVERY seconds of chat XP
+    if not chat or up or time.time() - last_xp_save >= XP_SAVE_EVERY:
+        if save_levels():
+            last_xp_save = time.time()
     return up
 
 
@@ -1443,7 +1471,7 @@ GAME_XP_WINDOW = 3600  # ...per hour (stops farming)
 
 def game_xp(guild, member, amount):
     """Give game XP, capped per hour. Returns (xp actually given, new level or None)."""
-    data = levels.setdefault(str(guild.id), {}).setdefault(str(member.id), {"xp": 0, "level": 0, "last": 0})
+    data = xp_row(guild, member)
     now = time.time()
     if now - data.get("game_start", 0) >= GAME_XP_WINDOW:
         data["game_start"], data["game_xp"] = now, 0

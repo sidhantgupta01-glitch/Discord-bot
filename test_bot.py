@@ -1,0 +1,52 @@
+"""Quick checks. Run before pushing:  TOKEN= venv/bin/python test_bot.py"""
+import json
+import os
+import tempfile
+
+os.chdir(tempfile.mkdtemp())  # never touch the real data files
+import bot  # noqa: E402
+import discord  # noqa: E402
+
+assert len(bot.bot.tree.get_commands()) == 24
+
+# safe saves + backup + corrupt restore
+assert bot.save_json("x.json", {"a": 1}) and bot.save_json("x.json", {"a": 2})
+assert json.load(open("x.json.bak")) == {"a": 1}
+open("x.json", "w").write("{broken")
+assert bot.load_json("x.json") == {"a": 1}
+assert any(f.startswith("x.json.corrupt") for f in os.listdir("."))
+assert bot.save_json("x.json", {"s": {1}}) is False and json.load(open("x.json.bak")) == {"a": 1}
+
+# lock restores exact old values
+po = discord.PermissionOverwrite(send_messages=True)
+state = bot.lock_state(po, None)
+for field in bot.LOCK_FIELDS:
+    setattr(po, field, False)
+bot.apply_unlock(po, state)
+assert po.send_messages is True and po.create_public_threads is None
+
+# scam filter
+assert bot.scam_reason("free robux at robiox.com/login")
+assert bot.scam_reason("https://discord-nitro.gift/x")
+assert not bot.scam_reason("play on roblox.com")
+
+# old transcripts get cleaned
+os.makedirs(bot.TRANSCRIPT_DIR)
+old = os.path.join(bot.TRANSCRIPT_DIR, "old.txt")
+open(old, "w").close()
+os.utime(old, (0, 0))
+assert bot.backup_transcript("ticket-1", b"hi") and not os.path.exists(old)
+
+print("all tests passed")
+
+# chat XP saves are batched; level-ups save at once
+class G: id = 1
+class M: id = 2
+bot.levels.clear(); bot.last_xp_save = 0
+bot.add_xp(G, M, 1, chat=True)
+first = os.path.getmtime(bot.XP_FILE)
+os.remove(bot.XP_FILE)
+bot.add_xp(G, M, 1, chat=True)
+assert not os.path.exists(bot.XP_FILE), "second chat XP within 30s should not save"
+assert bot.add_xp(G, M, 200, chat=True) == 1 and os.path.exists(bot.XP_FILE), "level-up saves now"
+print("xp batching ok")
