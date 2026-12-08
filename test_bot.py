@@ -1,4 +1,5 @@
 """Quick checks. Run before pushing:  TOKEN= venv/bin/python test_bot.py"""
+import io
 import json
 import os
 import tempfile
@@ -7,7 +8,7 @@ os.chdir(tempfile.mkdtemp())  # never touch the real data files
 import bot  # noqa: E402
 import discord  # noqa: E402
 
-assert len(bot.bot.tree.get_commands()) == 28
+assert len(bot.bot.tree.get_commands()) == 29
 
 # safe saves + backup + corrupt restore
 assert bot.save_json("x.json", {"a": 1}) and bot.save_json("x.json", {"a": 2})
@@ -62,3 +63,12 @@ bot.add_xp(G, M, 1, chat=True)
 assert not os.path.exists(bot.XP_FILE), "second chat XP within 30s should not save"
 assert bot.add_xp(G, M, 200, chat=True) == 1 and os.path.exists(bot.XP_FILE), "level-up saves now"
 print("xp batching ok")
+
+# rank card renders
+from PIL import Image
+_av = io.BytesIO(); Image.new("RGB", (64, 64), "red").save(_av, "PNG")
+_card = bot.rank_card(_av.getvalue(), "Tester", 3, 50, 200, 1)
+assert Image.open(_card).size == (934, 282)
+_g = {"prize": "P", "winners": 2, "end": 1, "host": 5, "entrants": [1, 2, 3]}
+assert [f.value for f in bot.giveaway_embed(_g).fields][:2] == ["2", "3"]
+print("ui ok")

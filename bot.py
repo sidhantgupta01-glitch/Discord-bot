@@ -167,14 +167,17 @@ def is_staff(member):
     return bool(staff and staff in member.roles)
 
 
-async def log(guild, title, text, color=None, file=None, files=None):
+async def log(guild, title, text, color=None, file=None, files=None, thumb=None):
     """Post an entry in the mod-logs channel (if it exists)."""
     channel = find_channel(guild, LOG_CHANNEL_ID, LOG_CHANNEL)
     if channel is None:
         return False
     try:
         extra = {"file": file} if file is not None else {"files": files} if files else {}
-        await channel.send(embed=make_embed(title, text, color or BLUE), **extra)
+        embed = make_embed(title, text, color or BLUE)
+        if thumb:
+            embed.set_thumbnail(url=thumb)
+        await channel.send(embed=embed, **extra)
         return True
     except discord.HTTPException as e:
         print("WARNING: can't post in the log channel -", repr(e))
@@ -183,7 +186,7 @@ async def log(guild, title, text, color=None, file=None, files=None):
 
 def make_embed(title, description="", color=BLUE):
     """One place that builds every embed, so they all look the same."""
-    embed = discord.Embed(title=title, description=description, color=color)
+    embed = discord.Embed(title=title, description=description, color=color, timestamp=discord.utils.utcnow())
     if bot.user:
         embed.set_footer(text=bot.user.name, icon_url=bot.user.display_avatar.url)
     return embed
@@ -314,7 +317,7 @@ HELP = {
                       ("timeout", "Timeout a member"), ("untimeout", "Remove a member's timeout"),
                       ("kick", "Kick a member"), ("ban", "Ban a member"), ("clear", "Delete messages"), ("lock", "Lock this channel"), ("unlock", "Unlock this channel")],
     "🎫 Tickets (Staff)": [("add", "Add a member to this ticket"), ("remove", "Remove a member from this ticket")],
-    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("rolespanel", "Post the ping-role buttons"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules"), ("giveaway", "Start a giveaway")],
+    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("rolespanel", "Post the ping-role buttons"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules"), ("giveaway", "Start a giveaway"), ("endgiveaway", "End a giveaway early")],
 }
 
 
@@ -322,7 +325,7 @@ HELP = {
 async def help(ctx):
     perms = ctx.author.guild_permissions if ctx.guild else None
     is_mod = perms and (perms.kick_members or perms.ban_members or perms.manage_messages or perms.manage_channels or perms.moderate_members)
-    text = "# 📖 Commands\n"
+    embed = make_embed("📖 Commands", "Type `/` and pick a command, or use `!` before it.", BLUE)
     for section, cmds in HELP.items():
         if section == "🛡️ Moderation" and not is_mod:
             continue
@@ -330,10 +333,9 @@ async def help(ctx):
             continue
         if section == "⚙️ Admin" and not (perms and perms.administrator):
             continue
-        text += "\n**" + section + "**\n" + "\n".join("`/" + c + "` — " + d for c, d in cmds) + "\n"
-    embed = discord.Embed(description=text, color=BLUE)
+        embed.add_field(name=section, value="\n".join("`/" + c + "` — " + d for c, d in cmds), inline=False)
     if bot.user:
-        embed.set_footer(text=bot.user.name, icon_url=bot.user.display_avatar.url)
+        embed.set_thumbnail(url=bot.user.display_avatar.url)
     await reply(ctx, embed, private=True)
 
 
@@ -1674,10 +1676,37 @@ async def on_message(message):
     await bot.process_commands(message)  # keeps ! commands working
 
 
+def rank_card(avatar_png, name, level, xp, needed, position):
+    """934x282 rank card PNG (BytesIO) with round avatar and XP bar."""
+    from PIL import Image, ImageDraw, ImageFont
+    W, H = 934, 282
+    img = Image.new("RGB", (W, H), (35, 39, 42))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((12, 12, W - 12, H - 12), 24, fill=(47, 49, 54))
+    av = Image.open(io.BytesIO(avatar_png)).convert("RGBA").resize((180, 180))
+    mask = Image.new("L", (180, 180), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, 180, 180), fill=255)
+    img.paste(av, (50, 51), mask)
+    font = lambda size: ImageFont.load_default(size=size)
+    d.text((270, 60), name[:20], font=font(44), fill="white")
+    d.text((W - 50, 60), "#" + str(position) + "   LVL " + str(level), font=font(36), fill=(254, 231, 92), anchor="ra")
+    d.text((W - 50, 150), str(xp) + " / " + str(needed) + " XP", font=font(26), fill=(185, 187, 190), anchor="ra")
+    bar = (270, 190, W - 50, 230)
+    d.rounded_rectangle(bar, 20, fill=(72, 75, 78))
+    frac = max(0.0, min(1.0, xp / needed))
+    if frac > 0:
+        d.rounded_rectangle((bar[0], bar[1], max(bar[0] + 40, bar[0] + int((bar[2] - bar[0]) * frac)), bar[3]), 20, fill=(88, 101, 242))
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    out.seek(0)
+    return out
+
+
 @bot.hybrid_command(description="See your level (or someone else's)")
 @commands.guild_only()
 async def rank(ctx, member: discord.Member = None):
     member = member or ctx.author
+    await ctx.defer()  # the card can take over Discord's 3 second limit
     data = levels.get(str(ctx.guild.id), {}).get(str(member.id), {"xp": 0, "level": 0})
     needed = xp_needed(data["level"])
     ids = [uid for uid, _ in guild_ranking(ctx.guild)]
@@ -1689,7 +1718,13 @@ async def rank(ctx, member: discord.Member = None):
     embed.add_field(name="XP", value=str(data["xp"]) + " / " + str(needed))
     embed.add_field(name="Rank", value="#" + str(position))
     embed.add_field(name="Progress", value=progress_bar(data["xp"], needed), inline=False)
-    await reply(ctx, embed)
+    try:
+        avatar = await member.display_avatar.replace(size=128, format="png").read()
+        card = await asyncio.to_thread(rank_card, avatar, member.display_name, data["level"], data["xp"], needed, position)
+        await ctx.send(file=discord.File(card, filename="rank.png"))
+    except Exception:  # card is a bonus: fall back to the plain embed
+        logging.exception("rank card failed")
+        await reply(ctx, embed)
 
 
 @bot.hybrid_command(description="Top 10 most active members")
@@ -1702,6 +1737,9 @@ async def leaderboard(ctx):
         badge = medals[i] if i < 3 else "**" + str(i + 1) + ".**"
         lines.append(badge + " <@" + uid + "> — Level " + str(data["level"]) + " (" + str(data["xp"]) + " XP)")
     embed = make_embed("🏆 Leaderboard", "\n".join(lines) or "No one has XP yet. Start chatting!", GOLD)
+    first = top and ctx.guild.get_member(int(top[0][0]))
+    if first:
+        embed.set_thumbnail(url=first.display_avatar.url)
     await reply(ctx, embed)
 
 
@@ -2043,7 +2081,7 @@ async def on_raw_message_delete(payload):
     text = "By " + msg.author.mention + " (" + str(msg.author.id) + ") in " + where + "\n" + quote(msg.content)
     if msg.attachments:
         text += "\nAttachments: " + ", ".join(a.filename for a in msg.attachments)[:500]
-    await log(guild, "🗑️ Message deleted", text, RED)
+    await log(guild, "🗑️ Message deleted", text, RED, thumb=msg.author.display_avatar.url)
 
 
 @bot.event
@@ -2098,7 +2136,7 @@ async def on_member_remove(member):
     joined = "<t:" + str(int(member.joined_at.timestamp())) + ":R>" if member.joined_at else "unknown"
     await log(member.guild, "📤 Member left (or was kicked/banned)",
               member.mention + " (" + str(member) + ", " + str(member.id) + ")\nJoined: " + joined
-              + "\nRoles: " + roles[:1000] + "\nMembers now: " + str(member.guild.member_count), GOLD)
+              + "\nRoles: " + roles[:1000] + "\nMembers now: " + str(member.guild.member_count), GOLD, thumb=member.display_avatar.url)
 
 
 @tasks.loop(minutes=10)  # Discord only allows 2 channel renames per 10 minutes
@@ -2203,6 +2241,22 @@ GIVEAWAY_KEYS = {"guild": int, "channel": int, "prize": str, "winners": int, "en
 giveaways = {mid: g for mid, g in load_json(GIVEAWAY_FILE).items()  # drop broken entries so they can't crash the end timer
              if isinstance(g, dict) and all(isinstance(g.get(k), t) for k, t in GIVEAWAY_KEYS.items())}
 giveaway_tasks = {}  # message_id -> task that ends it (kept so it isn't garbage-collected)
+giveaway_stop = {}  # message_id -> Event; /endgiveaway sets it to wake the timer early (no task cancelling)
+giveaway_edits = {}  # message_id -> pending Entries-count edit, so many clicks = one edit every few seconds
+
+
+async def flush_giveaway_count(message):
+    try:
+        await asyncio.sleep(3)
+        g = giveaways.get(str(message.id))
+        ev = giveaway_stop.get(str(message.id))
+        if g is not None and not (ev and ev.is_set()):
+            await message.edit(embed=giveaway_embed(g))
+    except discord.HTTPException:
+        pass
+    finally:
+        giveaway_edits.pop(str(message.id), None)
+
 
 
 class GiveawayView(SafeView):
@@ -2230,6 +2284,20 @@ class GiveawayView(SafeView):
             return
         text = "You left the giveaway." if leaving else "You're in! Good luck. (Click again to leave.)"
         await interaction.response.send_message(embed=make_embed("🎉 Giveaway", text, GREEN), ephemeral=True)
+        mid = str(interaction.message.id)
+        if mid not in giveaway_edits:
+            giveaway_edits[mid] = asyncio.create_task(flush_giveaway_count(interaction.message))
+
+
+def giveaway_embed(g, ended=False, result=""):
+    embed = make_embed("🎉 GIVEAWAY ENDED" if ended else "🎉 GIVEAWAY", "**" + g["prize"] + "**"
+                       + ("\n" + result if ended else "\nClick **Enter** to join!"), GOLD)
+    embed.add_field(name="Winners", value=str(g["winners"]))
+    embed.add_field(name="Entries", value=str(len(g["entrants"])))
+    embed.add_field(name="Ended" if ended else "Ends", value="<t:" + str(g["end"]) + ":R>")
+    if g.get("host"):
+        embed.add_field(name="Hosted by", value="<@" + str(g["host"]) + ">")
+    return embed
 
 
 async def end_giveaway(mid):
@@ -2238,10 +2306,16 @@ async def end_giveaway(mid):
         g = giveaways.get(mid)
         if g is None:
             return
-        await asyncio.sleep(max(0, g["end"] - time.time()))
+        try:
+            await asyncio.wait_for(giveaway_stop.setdefault(mid, asyncio.Event()).wait(), max(0, g["end"] - time.time()))
+        except TimeoutError:
+            pass
         # remove first: a crash after this means no announcement, never a second draw
         giveaways.pop(mid, None)
         save_json(GIVEAWAY_FILE, giveaways)
+        pending = giveaway_edits.pop(mid, None)
+        if pending:
+            pending.cancel()  # a late Entries edit must not overwrite the ENDED embed
         guild = bot.get_guild(g["guild"])
         channel = guild and guild.get_channel_or_thread(g["channel"])
         if not channel:
@@ -2251,8 +2325,7 @@ async def end_giveaway(mid):
         result = ("Winner(s): " + ", ".join(m.mention for m in winners)) if winners else "Nobody entered, so there's no winner."
         try:
             msg = await channel.fetch_message(int(mid))
-            await msg.edit(embed=make_embed("🎉 GIVEAWAY ENDED", "**Prize:** " + g["prize"] + "\n" + result
-                                            + "\nEntries: " + str(len(g["entrants"])), GOLD), view=None)
+            await msg.edit(embed=giveaway_embed(g, True, result), view=None)
         except discord.HTTPException:
             pass  # message deleted; still announce
         try:
@@ -2267,6 +2340,7 @@ async def end_giveaway(mid):
         logging.exception("Giveaway " + mid + " failed to end")
     finally:
         giveaway_tasks.pop(mid, None)
+        giveaway_stop.pop(mid, None)
 
 
 @bot.hybrid_command(description="Start a giveaway (admin)")
@@ -2279,15 +2353,14 @@ async def giveaway(ctx, minutes: int, winners: int, *, prize: str):
         return
     prize = discord.utils.escape_markdown(prize[:200])
     end = int(time.time()) + minutes * 60
-    embed = make_embed("🎉 GIVEAWAY", "**Prize:** " + prize + "\n**Winners:** " + str(winners) + "\n**Ends:** <t:" + str(end) + ":R>"
-                       + "\nHosted by " + ctx.author.mention + "\n\nClick **Enter** to join!", GOLD)
+    g = {"guild": ctx.guild.id, "channel": ctx.channel.id, "prize": prize, "winners": winners, "end": end, "host": ctx.author.id, "entrants": []}
     try:
-        msg = await ctx.channel.send(embed=embed, view=GiveawayView())
+        msg = await ctx.channel.send(embed=giveaway_embed(g), view=GiveawayView())
     except discord.HTTPException:
         await reply(ctx, make_embed("❌ Missing permission", "I couldn't post in this channel.", RED), private=True)
         return
     mid = str(msg.id)
-    giveaways[mid] = {"guild": ctx.guild.id, "channel": ctx.channel.id, "prize": prize, "winners": winners, "end": end, "host": ctx.author.id, "entrants": []}
+    giveaways[mid] = g
     if not save_json(GIVEAWAY_FILE, giveaways):
         giveaways.pop(mid)
         bot_deleted.add(msg.id)
@@ -2301,6 +2374,32 @@ async def giveaway(ctx, minutes: int, winners: int, *, prize: str):
     if ctx.interaction:
         await ctx.send("Giveaway started.", ephemeral=True)
     await log(ctx.guild, "🎉 Giveaway started", prize + " · " + str(winners) + " winner(s) · ends <t:" + str(end) + ":R>\nBy: " + ctx.author.mention)
+
+
+@bot.hybrid_command(description="End a giveaway now and pick winners (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def endgiveaway(ctx, message_id: str = None):
+    """No id = the newest running giveaway in this channel."""
+    mine = [mid for mid, g in giveaways.items() if g["guild"] == ctx.guild.id]
+    if message_id is None:
+        mine = [mid for mid in mine if giveaways[mid]["channel"] == ctx.channel.id]
+        mid = max(mine, key=int) if mine else None
+    else:
+        mid = message_id.strip() if message_id.strip() in mine else None
+    if mid is None:
+        await reply(ctx, make_embed("❌ Not found", "No running giveaway found. Use it in the giveaway's channel, or give the message ID.", RED), private=True)
+        return
+    ev = giveaway_stop.setdefault(mid, asyncio.Event())
+    if ev.is_set():
+        await reply(ctx, make_embed("ℹ️ Already ending", "That giveaway is already being ended.", GOLD), private=True)
+        return
+    giveaways[mid]["end"] = int(time.time())  # so the ended embed shows the real end time
+    prize = giveaways[mid]["prize"]
+    ev.set()  # wakes the timer task, which draws winners as normal
+    await reply(ctx, make_embed("🎉 Ending giveaway", "Picking winners now.", GREEN), private=True)
+    await log(ctx.guild, "🎉 Giveaway ended early", prize + "\nBy: " + ctx.author.mention)
 
 
 async def setup_hook():
