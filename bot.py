@@ -2019,6 +2019,12 @@ def quote(text, limit=1500):
     return "```" + (text or "(no text)") + "```"
 
 
+def embed_text(e):
+    """Embeds (all bot log messages) as plain text for the .txt dump."""
+    parts = [e.title, e.description] + [f.name + ": " + f.value for f in e.fields] + [e.footer.text if e.footer else None]
+    return "\n    [embed] " + "\n    ".join(p for p in parts if p)
+
+
 @bot.event
 async def on_raw_message_delete(payload):
     if payload.message_id in bot_deleted:
@@ -2048,13 +2054,30 @@ async def on_raw_bulk_message_delete(payload):
         return
     msgs = sorted(payload.cached_messages, key=lambda m: m.created_at)
     lines = [m.created_at.strftime("%Y-%m-%d %H:%M UTC") + " | " + str(m.author) + " (" + str(m.author.id) + "): " + m.content
+             + "".join(embed_text(e) for e in m.embeds)
              + (" [files: " + ", ".join(a.filename for a in m.attachments) + "]" if m.attachments else "") for m in msgs]
+    # re-upload deleted files (e.g. old backups/logs) from Discord's cache; up to 9 so the .txt still fits in one message
+    txt = "\n".join(lines).encode()
+    saved, skipped, budget = [], 0, 9_500_000 - len(txt)  # stay under Discord's 10 MB upload limit per message
+    for a in [a for m in msgs for a in m.attachments]:
+        if len(saved) == 9 or a.size > budget:
+            skipped += 1
+            continue
+        try:
+            saved.append(await a.to_file(use_cached=True))
+            budget -= a.size
+        except Exception:  # expired cache link or network error: just skip that file
+            skipped += 1
     missing = len(payload.message_ids) - len(msgs)
     text = str(len(payload.message_ids)) + " messages deleted in <#" + str(payload.channel_id) + ">"
     if missing:
         text += "\n" + str(missing) + " were sent before my last restart, so I don't have their text."
-    file = discord.File(io.BytesIO("\n".join(lines).encode()), filename="deleted-messages.txt") if lines else None
-    await log(guild, "🗑️ Messages bulk-deleted", text, RED, file=file)
+    if skipped:
+        text += "\n" + str(skipped) + " file(s) too big or already gone, not re-uploaded."
+    files = [discord.File(io.BytesIO(txt), filename="deleted-messages.txt")] if lines else []
+    if not await log(guild, "🗑️ Messages bulk-deleted", text, RED, files=(files + saved) or None) and saved:
+        await log(guild, "🗑️ Messages bulk-deleted", text + "\nCouldn't re-upload the deleted files.", RED,
+                  file=discord.File(io.BytesIO(txt), filename="deleted-messages.txt") if lines else None)  # first File is closed after send
 
 
 async def log_edit(before, after):
@@ -2066,7 +2089,7 @@ async def log_edit(before, after):
 
 
 # ---------- MEMBER LEAVE / COUNT ----------
-MEMBER_COUNT_PREFIX = "Members: "  # a voice channel whose name starts with this gets the live count
+MEMBER_COUNT_PREFIX = "📈・Members: "  # a voice channel whose name starts with this gets the live count
 
 
 @bot.event

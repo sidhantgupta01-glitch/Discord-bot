@@ -36,6 +36,8 @@ assert not bot.scam_reason("[roblox](https://www.roblox.com/games/1)")
 q = bot.quote("hi https://evil.tld/x ```")
 assert "evil[.]tld" in q and q.count("```") == 2
 assert bot.quote("") == "```(no text)```" and len(bot.quote("a" * 5000)) < 1600
+e = bot.discord.Embed(title="T", description="D").add_field(name="F", value="V")
+assert bot.embed_text(e) == "\n    [embed] T\n    D\n    F: V", bot.embed_text(e)
 
 # old transcripts get cleaned
 os.makedirs(bot.TRANSCRIPT_DIR)
