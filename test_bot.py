@@ -71,4 +71,28 @@ _card = bot.rank_card(_av.getvalue(), "Tester", 3, 50, 200, 1)
 assert Image.open(_card).size == (934, 282)
 _g = {"prize": "P", "winners": 2, "end": 1, "host": 5, "entrants": [1, 2, 3]}
 assert [f.value for f in bot.giveaway_embed(_g).fields][:2] == ["2", "3"]
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
+async def _leave_tests():
+    msg = MagicMock(id=999)
+    bot.giveaways["999"] = {"end": 9e12, "entrants": [5], "prize": "x", "guild": 1, "channel": 1, "winners": 1, "host": 1}
+    bot.save_json = lambda *a: True
+    def inter():
+        i = MagicMock(); i.user.id = 5; i.response.edit_message = AsyncMock(); return i
+    v = bot.LeaveGiveawayView(msg)
+    await v.stay.callback(inter())
+    assert bot.giveaways["999"]["entrants"] == [5]
+    v = bot.LeaveGiveawayView(msg)
+    await v.leave.callback(inter())
+    assert bot.giveaways["999"]["entrants"] == []
+    t1 = bot.giveaway_edits["999"]; bot.schedule_count_edit(msg)
+    assert bot.giveaway_edits["999"] is t1  # debounced: one task
+    t1.cancel()
+    bot.giveaways.pop("999")
+
+_save = bot.save_json
+asyncio.run(_leave_tests())
+bot.save_json = _save
 print("ui ok")

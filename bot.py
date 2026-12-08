@@ -2242,12 +2242,12 @@ giveaways = {mid: g for mid, g in load_json(GIVEAWAY_FILE).items()  # drop broke
              if isinstance(g, dict) and all(isinstance(g.get(k), t) for k, t in GIVEAWAY_KEYS.items())}
 giveaway_tasks = {}  # message_id -> task that ends it (kept so it isn't garbage-collected)
 giveaway_stop = {}  # message_id -> Event; /endgiveaway sets it to wake the timer early (no task cancelling)
-giveaway_edits = {}  # message_id -> pending Entries-count edit, so many clicks = one edit every few seconds
+giveaway_edits = {}  # message_id -> pending Entries-count edit, so many clicks = one edit every 30s
 
 
 async def flush_giveaway_count(message):
     try:
-        await asyncio.sleep(3)
+        await asyncio.sleep(30)  # Entries count refreshes at most every 30s
         g = giveaways.get(str(message.id))
         ev = giveaway_stop.get(str(message.id))
         if g is not None and not (ev and ev.is_set()):
@@ -2270,23 +2270,62 @@ class GiveawayView(SafeView):
             await tell(interaction, "This giveaway has ended.")
             return
         uid = interaction.user.id
-        leaving = uid in g["entrants"]
-        if leaving:
-            g["entrants"].remove(uid)
-        else:
-            g["entrants"].append(uid)
+        if uid in g["entrants"]:
+            view = LeaveGiveawayView(interaction.message)
+            await interaction.response.send_message(embed=make_embed("🎉 Leave the giveaway?", "You're already entered. Leave it?", GOLD), view=view, ephemeral=True)
+            view.interaction = interaction
+            return
+        g["entrants"].append(uid)
         if not save_json(GIVEAWAY_FILE, giveaways):
-            if leaving:
-                g["entrants"].append(uid)
-            else:
-                g["entrants"].remove(uid)
+            g["entrants"].remove(uid)
             await tell(interaction, SAVE_FAILED)
             return
-        text = "You left the giveaway." if leaving else "You're in! Good luck. (Click again to leave.)"
-        await interaction.response.send_message(embed=make_embed("🎉 Giveaway", text, GREEN), ephemeral=True)
-        mid = str(interaction.message.id)
-        if mid not in giveaway_edits:
-            giveaway_edits[mid] = asyncio.create_task(flush_giveaway_count(interaction.message))
+        await interaction.response.send_message(embed=make_embed("🎉 Giveaway", "You're in! Good luck. (Click again to leave.)", GREEN), ephemeral=True)
+        schedule_count_edit(interaction.message)
+
+
+def schedule_count_edit(message):
+    mid = str(message.id)
+    if mid not in giveaway_edits:
+        giveaway_edits[mid] = asyncio.create_task(flush_giveaway_count(message))
+
+
+class LeaveGiveawayView(SafeView):
+    def __init__(self, giveaway_message):
+        super().__init__(timeout=30)
+        self.giveaway_message = giveaway_message
+        self.interaction = None
+
+    async def on_timeout(self):
+        if self.interaction:
+            try:
+                await self.interaction.edit_original_response(embed=make_embed("⏰ Timed out", "You're still in the giveaway.", GOLD), view=None)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Yes, leave", style=discord.ButtonStyle.red)
+    async def leave(self, interaction, button):
+        self.stop()
+        g = giveaways.get(str(self.giveaway_message.id))
+        uid = interaction.user.id
+        if g is None or time.time() >= g["end"]:
+            await interaction.response.edit_message(embed=make_embed("🎉 Giveaway", "This giveaway has ended.", GOLD), view=None)
+            return
+        if uid not in g["entrants"]:
+            await interaction.response.edit_message(embed=make_embed("🎉 Giveaway", "You already left.", GOLD), view=None)
+            return
+        g["entrants"].remove(uid)
+        if not save_json(GIVEAWAY_FILE, giveaways):
+            g["entrants"].append(uid)
+            await interaction.response.edit_message(embed=make_embed("❌ Error", SAVE_FAILED, RED), view=None)
+            return
+        await interaction.response.edit_message(embed=make_embed("🎉 Giveaway", "You left the giveaway.", GREEN), view=None)
+        schedule_count_edit(self.giveaway_message)
+
+    @discord.ui.button(label="Stay", style=discord.ButtonStyle.grey)
+    async def stay(self, interaction, button):
+        self.stop()
+        await interaction.response.edit_message(embed=make_embed("🎉 Giveaway", "You're still in. Good luck!", GREEN), view=None)
 
 
 def giveaway_embed(g, ended=False, result=""):
@@ -2316,6 +2355,10 @@ async def end_giveaway(mid):
         pending = giveaway_edits.pop(mid, None)
         if pending:
             pending.cancel()  # a late Entries edit must not overwrite the ENDED embed
+            try:
+                await pending  # let an in-flight edit finish before the final edit
+            except (asyncio.CancelledError, Exception):
+                pass
         guild = bot.get_guild(g["guild"])
         channel = guild and guild.get_channel_or_thread(g["channel"])
         if not channel:
