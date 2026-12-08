@@ -7,7 +7,7 @@ os.chdir(tempfile.mkdtemp())  # never touch the real data files
 import bot  # noqa: E402
 import discord  # noqa: E402
 
-assert len(bot.bot.tree.get_commands()) == 25
+assert len(bot.bot.tree.get_commands()) == 28
 
 # safe saves + backup + corrupt restore
 assert bot.save_json("x.json", {"a": 1}) and bot.save_json("x.json", {"a": 2})
@@ -31,6 +31,11 @@ assert bot.scam_reason("https://discord-nitro.gift/x")
 assert not bot.scam_reason("play on roblox.com")
 assert bot.scam_reason("[roblox.com/login](https://evil.tld/x)") == "masked fake link"
 assert not bot.scam_reason("[roblox](https://www.roblox.com/games/1)")
+
+# deleted/edited message log text: exact, links defanged, can't break out of the code block
+q = bot.quote("hi https://evil.tld/x ```")
+assert "evil[.]tld" in q and q.count("```") == 2
+assert bot.quote("") == "```(no text)```" and len(bot.quote("a" * 5000)) < 1600
 
 # old transcripts get cleaned
 os.makedirs(bot.TRANSCRIPT_DIR)

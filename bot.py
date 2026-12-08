@@ -16,7 +16,7 @@ import urllib.parse
 
 import aiohttp
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 load_dotenv()  # reads .env if it exists (local testing only)
@@ -72,10 +72,11 @@ class HeroBot(commands.Bot):
         await super().close()
 
 
-bot = HeroBot(command_prefix="!", intents=intents, help_command=None)
+bot = HeroBot(command_prefix="!", intents=intents, help_command=None, max_messages=5000)  # message cache: deleted-message logs can show text
 
 
 # ---------- HELPERS ----------
+bot_deleted = set()  # ids of messages the bot removed itself, so the delete log skips them
 data_problems = []  # file problems found at startup; posted to the log channel once the bot is online
 
 
@@ -166,16 +167,14 @@ def is_staff(member):
     return bool(staff and staff in member.roles)
 
 
-async def log(guild, title, text, color=None, file=None):
+async def log(guild, title, text, color=None, file=None, files=None):
     """Post an entry in the mod-logs channel (if it exists)."""
     channel = find_channel(guild, LOG_CHANNEL_ID, LOG_CHANNEL)
     if channel is None:
         return False
     try:
-        if file is not None:
-            await channel.send(embed=make_embed(title, text, color or BLUE), file=file)
-        else:
-            await channel.send(embed=make_embed(title, text, color or BLUE))
+        extra = {"file": file} if file is not None else {"files": files} if files else {}
+        await channel.send(embed=make_embed(title, text, color or BLUE), **extra)
         return True
     except discord.HTTPException as e:
         print("WARNING: can't post in the log channel -", repr(e))
@@ -309,13 +308,13 @@ async def on_member_join(member):
 
 # ---------- HELP ----------
 HELP = {
-    "🎮 General": [("game", "Link to our Roblox game"), ("rank", "Your level and XP"), ("leaderboard", "Top 10 members")],
+    "🎮 General": [("game", "Link to our Roblox game"), ("suggest", "Suggest an idea"), ("rank", "Your level and XP"), ("leaderboard", "Top 10 members")],
     "🕹️ Games": [("trivia", "Endless trivia, pick any topic"), ("triviatop", "Best trivia streaks"), ("guess", "Guess the number 1-50")],
-    "🛡️ Moderation": [("warn", "Warn a member"), ("warnings", "See someone's warnings"), ("delwarn", "Delete one warning by number"), ("clearwarns", "Remove all of someone's warnings"),
+    "🛡️ Moderation": [("warn", "Warn a member"), ("warnings", "See someone's warnings"), ("delwarn", "Delete one warning by number"), ("clearwarns", "Remove all of someone's warnings"), ("userinfo", "Info card for a member"),
                       ("timeout", "Timeout a member"), ("untimeout", "Remove a member's timeout"),
                       ("kick", "Kick a member"), ("ban", "Ban a member"), ("clear", "Delete messages"), ("lock", "Lock this channel"), ("unlock", "Unlock this channel")],
     "🎫 Tickets (Staff)": [("add", "Add a member to this ticket"), ("remove", "Remove a member from this ticket")],
-    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("rolespanel", "Post the ping-role buttons"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules")],
+    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("rolespanel", "Post the ping-role buttons"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules"), ("giveaway", "Start a giveaway")],
 }
 
 
@@ -849,6 +848,7 @@ async def remove_old_panel(channel, title):
         async for msg in channel.history(limit=200):
             if msg.author == bot.user and msg.embeds and msg.embeds[0].title == title:
                 try:
+                    bot_deleted.add(msg.id)
                     await msg.delete()
                 except discord.HTTPException:
                     pass  # skip this one, keep checking the rest
@@ -1612,10 +1612,11 @@ async def scam_check(message):
     reason = scam_reason(message.content)
     if not reason:
         return False
+    bot_deleted.add(message.id)
     try:
         await message.delete()
     except discord.HTTPException:
-        pass
+        bot_deleted.discard(message.id)
     try:
         await message.channel.send(
             embed=make_embed("🛡️ Link removed", message.author.mention + ", suspicious/scam links aren't allowed here.", RED),
@@ -1637,7 +1638,8 @@ async def scam_check(message):
 @bot.event
 async def on_message_edit(before, after):
     if before.content != after.content:  # stops "post a clean message, then edit a scam link in"
-        await scam_check(after)
+        if not await scam_check(after):
+            await log_edit(before, after)
 
 
 @bot.event
@@ -2006,11 +2008,288 @@ async def guess(ctx):
 
 
 # ---------- KEEP BUTTONS WORKING AFTER RESTART ----------
+# ---------- MESSAGE LOGS ----------
+
+
+def quote(text, limit=1500):
+    """Exact message text for the log, links defanged so they can't be clicked."""
+    text = URL_RE.sub(lambda m: m.group(0).replace(".", "[.]"), text or "").replace("```", "` ` `")
+    if len(text) > limit:
+        text = text[:limit] + "… (cut, too long)"
+    return "```" + (text or "(no text)") + "```"
+
+
+@bot.event
+async def on_raw_message_delete(payload):
+    if payload.message_id in bot_deleted:
+        bot_deleted.discard(payload.message_id)
+        return
+    guild = payload.guild_id and bot.get_guild(payload.guild_id)
+    if not guild:
+        return
+    log_channel = find_channel(guild, LOG_CHANNEL_ID, LOG_CHANNEL)
+    if log_channel and payload.channel_id == log_channel.id:
+        return
+    where = "<#" + str(payload.channel_id) + ">"
+    msg = payload.cached_message
+    if msg is None or msg.author.bot:  # no text for messages sent before the last restart, so nothing useful to log
+        return
+    text = "By " + msg.author.mention + " (" + str(msg.author.id) + ") in " + where + "\n" + quote(msg.content)
+    if msg.attachments:
+        text += "\nAttachments: " + ", ".join(a.filename for a in msg.attachments)[:500]
+    await log(guild, "🗑️ Message deleted", text, RED)
+
+
+@bot.event
+async def on_raw_bulk_message_delete(payload):
+    """/clear and other bulk deletes: every remembered message goes to the log as a .txt file."""
+    guild = payload.guild_id and bot.get_guild(payload.guild_id)
+    if not guild:
+        return
+    msgs = sorted(payload.cached_messages, key=lambda m: m.created_at)
+    lines = [m.created_at.strftime("%Y-%m-%d %H:%M UTC") + " | " + str(m.author) + " (" + str(m.author.id) + "): " + m.content
+             + (" [files: " + ", ".join(a.filename for a in m.attachments) + "]" if m.attachments else "") for m in msgs]
+    missing = len(payload.message_ids) - len(msgs)
+    text = str(len(payload.message_ids)) + " messages deleted in <#" + str(payload.channel_id) + ">"
+    if missing:
+        text += "\n" + str(missing) + " were sent before my last restart, so I don't have their text."
+    file = discord.File(io.BytesIO("\n".join(lines).encode()), filename="deleted-messages.txt") if lines else None
+    await log(guild, "🗑️ Messages bulk-deleted", text, RED, file=file)
+
+
+async def log_edit(before, after):
+    if after.guild is None or after.author.bot:
+        return
+    await log(after.guild, "✏️ Message edited",
+              "By " + after.author.mention + " in " + after.channel.mention + " · [jump](" + after.jump_url + ")"
+              + "\n**Before**" + quote(before.content, 1000) + "\n**After**" + quote(after.content, 1000), BLUE)
+
+
+# ---------- MEMBER LEAVE / COUNT ----------
+MEMBER_COUNT_PREFIX = "Members: "  # a voice channel whose name starts with this gets the live count
+
+
+@bot.event
+async def on_member_remove(member):
+    roles = " ".join(r.mention for r in member.roles if not r.is_default()) or "none"
+    joined = "<t:" + str(int(member.joined_at.timestamp())) + ":R>" if member.joined_at else "unknown"
+    await log(member.guild, "📤 Member left (or was kicked/banned)",
+              member.mention + " (" + str(member) + ", " + str(member.id) + ")\nJoined: " + joined
+              + "\nRoles: " + roles[:1000] + "\nMembers now: " + str(member.guild.member_count), GOLD)
+
+
+@tasks.loop(minutes=10)  # Discord only allows 2 channel renames per 10 minutes
+async def update_member_count():
+    try:
+        for guild in bot.guilds:
+            channel = next((c for c in guild.voice_channels if c.name.startswith(MEMBER_COUNT_PREFIX)), None)
+            name = MEMBER_COUNT_PREFIX + str(guild.member_count)
+            if channel and channel.name != name:
+                try:
+                    await channel.edit(name=name, reason="Member count")
+                except discord.HTTPException as e:
+                    print("WARNING: couldn't rename the member count channel -", repr(e))
+    except Exception:  # an error would stop tasks.loop for good
+        logging.exception("update_member_count failed")
+
+
+# ---------- DAILY BACKUP ----------
+BACKUP_FILES = (XP_FILE, WARN_FILE, LOCK_FILE, TRIVIA_FILE, "giveaways.json")
+
+
+@tasks.loop(time=datetime.time(hour=0, tzinfo=datetime.timezone.utc))
+async def daily_backup():
+    try:
+        save_levels()  # chat XP is batched; write the latest first
+        # shortcut: files hold every server's data, so backups only run while the bot is in one server
+        if len(bot.guilds) != 1:
+            print("WARNING: daily backup skipped, bot is in", len(bot.guilds), "servers")
+            return
+        files = []
+        for p in BACKUP_FILES:
+            try:
+                with open(p, "rb") as f:
+                    files.append(discord.File(io.BytesIO(f.read()), filename=p))
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                print("WARNING: couldn't read", p, "for backup -", repr(e))
+        if files and not await log(bot.guilds[0], "💾 Daily backup", "Data files as of <t:" + str(int(time.time())) + ":f>. Keep these if the host ever loses them.", files=files):
+            print("WARNING: daily backup couldn't be posted")
+    except Exception:  # an error would stop tasks.loop for good
+        logging.exception("daily_backup failed")
+
+
+@update_member_count.before_loop
+@daily_backup.before_loop
+async def wait_ready():
+    await bot.wait_until_ready()
+
+
+# ---------- SUGGESTIONS ----------
+SUGGEST_CHANNEL = "💡・suggestions"
+
+
+@bot.hybrid_command(description="Suggest an idea for the game or server")
+@commands.guild_only()
+@commands.cooldown(1, 300, commands.BucketType.user)
+async def suggest(ctx, *, idea: str):
+    channel = discord.utils.get(ctx.guild.text_channels, name=SUGGEST_CHANNEL)
+    if channel is None:
+        ctx.command.reset_cooldown(ctx)
+        await reply(ctx, make_embed("❌ No suggestions channel", "Ask an admin to make a #" + SUGGEST_CHANNEL + " channel.", RED), private=True)
+        return
+    embed = make_embed("💡 Suggestion", idea[:1500], BLUE)
+    embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+    try:
+        msg = await channel.send(embed=embed)
+        await msg.add_reaction("👍")
+        await msg.add_reaction("👎")
+    except discord.HTTPException:
+        ctx.command.reset_cooldown(ctx)
+        await reply(ctx, make_embed("❌ Couldn't post", "I can't post or react in " + channel.mention + ". Tell an admin.", RED), private=True)
+        return
+    await reply(ctx, make_embed("✅ Suggestion posted", "Thanks! People can vote on it in " + channel.mention + ".", GREEN), private=True)
+
+
+# ---------- USER INFO ----------
+@bot.hybrid_command(description="See info about a member (staff)")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def userinfo(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    data = levels.get(str(ctx.guild.id), {}).get(str(member.id), {"xp": 0, "level": 0})
+    warn_count = len([w for w in user_warn_list(ctx.guild.id, member.id) if isinstance(w, dict)])
+    roles = " ".join(r.mention for r in reversed(member.roles) if not r.is_default()) or "none"
+    embed = make_embed("👤 " + member.display_name, member.mention + " (" + str(member.id) + ")", BLUE)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.add_field(name="Account made", value="<t:" + str(int(member.created_at.timestamp())) + ":R>")
+    embed.add_field(name="Joined", value="<t:" + str(int(member.joined_at.timestamp())) + ":R>" if member.joined_at else "unknown")
+    embed.add_field(name="Level", value=str(data["level"]))
+    embed.add_field(name="Warnings", value=str(warn_count))
+    if member.is_timed_out():
+        embed.add_field(name="Timed out until", value="<t:" + str(int(member.timed_out_until.timestamp())) + ":f>")
+    embed.add_field(name="Roles", value=roles[:1000], inline=False)
+    await reply(ctx, embed, private=True)
+
+
+# ---------- GIVEAWAYS ----------
+GIVEAWAY_FILE = "giveaways.json"
+GIVEAWAY_KEYS = {"guild": int, "channel": int, "prize": str, "winners": int, "end": int, "entrants": list}
+giveaways = {mid: g for mid, g in load_json(GIVEAWAY_FILE).items()  # drop broken entries so they can't crash the end timer
+             if isinstance(g, dict) and all(isinstance(g.get(k), t) for k, t in GIVEAWAY_KEYS.items())}
+giveaway_tasks = {}  # message_id -> task that ends it (kept so it isn't garbage-collected)
+
+
+class GiveawayView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Enter", emoji="🎉", style=discord.ButtonStyle.green, custom_id="giveaway:enter")
+    async def enter(self, interaction, button):
+        g = giveaways.get(str(interaction.message.id))
+        if g is None or time.time() >= g["end"]:
+            await tell(interaction, "This giveaway has ended.")
+            return
+        uid = interaction.user.id
+        leaving = uid in g["entrants"]
+        if leaving:
+            g["entrants"].remove(uid)
+        else:
+            g["entrants"].append(uid)
+        if not save_json(GIVEAWAY_FILE, giveaways):
+            if leaving:
+                g["entrants"].append(uid)
+            else:
+                g["entrants"].remove(uid)
+            await tell(interaction, SAVE_FAILED)
+            return
+        text = "You left the giveaway." if leaving else "You're in! Good luck. (Click again to leave.)"
+        await interaction.response.send_message(embed=make_embed("🎉 Giveaway", text, GREEN), ephemeral=True)
+
+
+async def end_giveaway(mid):
+    try:
+        await bot.wait_until_ready()
+        g = giveaways.get(mid)
+        if g is None:
+            return
+        await asyncio.sleep(max(0, g["end"] - time.time()))
+        # remove first: a crash after this means no announcement, never a second draw
+        giveaways.pop(mid, None)
+        save_json(GIVEAWAY_FILE, giveaways)
+        guild = bot.get_guild(g["guild"])
+        channel = guild and guild.get_channel_or_thread(g["channel"])
+        if not channel:
+            return
+        people = [m for m in (guild.get_member(uid) for uid in g["entrants"]) if m]  # only people still in the server
+        winners = random.SystemRandom().sample(people, min(g["winners"], len(people)))
+        result = ("Winner(s): " + ", ".join(m.mention for m in winners)) if winners else "Nobody entered, so there's no winner."
+        try:
+            msg = await channel.fetch_message(int(mid))
+            await msg.edit(embed=make_embed("🎉 GIVEAWAY ENDED", "**Prize:** " + g["prize"] + "\n" + result
+                                            + "\nEntries: " + str(len(g["entrants"])), GOLD), view=None)
+        except discord.HTTPException:
+            pass  # message deleted; still announce
+        try:
+            if winners:
+                await channel.send("🎉 Congrats " + ", ".join(m.mention for m in winners) + "! You won **" + g["prize"] + "**",
+                                   allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            else:
+                await channel.send(embed=make_embed("🎉 Giveaway ended", result, GOLD))
+        except discord.HTTPException:
+            print("WARNING: couldn't announce giveaway winner in", channel)
+    except Exception:
+        logging.exception("Giveaway " + mid + " failed to end")
+    finally:
+        giveaway_tasks.pop(mid, None)
+
+
+@bot.hybrid_command(description="Start a giveaway (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def giveaway(ctx, minutes: int, winners: int, *, prize: str):
+    if not 1 <= minutes <= 40320 or not 1 <= winners <= 20:
+        await reply(ctx, make_embed("❌ Invalid", "Minutes must be 1-40320 (28 days) and winners 1-20.", RED), private=True)
+        return
+    prize = discord.utils.escape_markdown(prize[:200])
+    end = int(time.time()) + minutes * 60
+    embed = make_embed("🎉 GIVEAWAY", "**Prize:** " + prize + "\n**Winners:** " + str(winners) + "\n**Ends:** <t:" + str(end) + ":R>"
+                       + "\nHosted by " + ctx.author.mention + "\n\nClick **Enter** to join!", GOLD)
+    try:
+        msg = await ctx.channel.send(embed=embed, view=GiveawayView())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post in this channel.", RED), private=True)
+        return
+    mid = str(msg.id)
+    giveaways[mid] = {"guild": ctx.guild.id, "channel": ctx.channel.id, "prize": prize, "winners": winners, "end": end, "host": ctx.author.id, "entrants": []}
+    if not save_json(GIVEAWAY_FILE, giveaways):
+        giveaways.pop(mid)
+        bot_deleted.add(msg.id)
+        try:
+            await msg.delete()
+        except discord.HTTPException:
+            pass
+        await reply(ctx, make_embed("❌ Giveaway not saved", SAVE_FAILED, RED), private=True)
+        return
+    giveaway_tasks[mid] = asyncio.create_task(end_giveaway(mid))
+    if ctx.interaction:
+        await ctx.send("Giveaway started.", ephemeral=True)
+    await log(ctx.guild, "🎉 Giveaway started", prize + " · " + str(winners) + " winner(s) · ends <t:" + str(end) + ":R>\nBy: " + ctx.author.mention)
+
+
 async def setup_hook():
     bot.add_view(VerifyView())
     bot.add_view(TicketView())
     bot.add_view(CloseView())
     bot.add_view(PingRolesView())
+    bot.add_view(GiveawayView())
+    for mid in list(giveaways):  # giveaways that were running before a restart
+        giveaway_tasks[mid] = asyncio.create_task(end_giveaway(mid))
+    update_member_count.start()
+    daily_backup.start()
     if not slash_commands:
         slash_commands.extend(bot.tree.get_commands())
         # remove old global copies so commands don't show twice
@@ -2038,6 +2317,8 @@ async def on_command_error(ctx, error):
         text = "I'm missing permissions for that. Tell an admin."
     elif isinstance(error, commands.NoPrivateMessage):
         text = "That command only works in the server, not in DMs."
+    elif isinstance(error, commands.CommandOnCooldown):
+        text = "Slow down! Try again in " + str(int(error.retry_after) + 1) + " seconds."
     else:
         print("Command error in", ctx.command, ":", repr(error))
         text = "Something went wrong. Try again in a moment."
