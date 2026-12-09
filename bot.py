@@ -311,7 +311,7 @@ async def on_member_join(member):
 
 # ---------- HELP ----------
 HELP = {
-    "🎮 General": [("game", "Link to our Roblox game"), ("suggest", "Suggest an idea"), ("rank", "Your level and XP"), ("leaderboard", "Top 10 members")],
+    "🎮 General": [("game", "Link to our Roblox game"), ("suggest", "Suggest an idea"), ("bugreport", "Report a game bug"), ("rank", "Your level and XP"), ("leaderboard", "Top 10 members")],
     "🕹️ Games": [("trivia", "Endless trivia, pick any topic"), ("triviatop", "Best trivia streaks"), ("guess", "Guess the number 1-50")],
     "🛡️ Moderation": [("warn", "Warn a member"), ("warnings", "See someone's warnings"), ("delwarn", "Delete one warning by number"), ("clearwarns", "Remove all of someone's warnings"), ("userinfo", "Info card for a member"),
                       ("timeout", "Timeout a member"), ("untimeout", "Remove a member's timeout"),
@@ -2211,6 +2211,58 @@ async def suggest(ctx, *, idea: str):
         await reply(ctx, make_embed("❌ Couldn't post", "I can't post or react in " + channel.mention + ". Tell an admin.", RED), private=True)
         return
     await reply(ctx, make_embed("✅ Suggestion posted", "Thanks! People can vote on it in " + channel.mention + ".", GREEN), private=True)
+
+
+# ---------- BUG REPORTS ----------
+BUG_CHANNEL = "🐛・bug-reports"
+BUG_COOLDOWN = 300  # seconds between reports per user
+bug_last = {}  # user id -> time of last report
+
+
+class BugModal(SafeModal, title="🐛 Report a bug"):
+    what = discord.ui.TextInput(label="What happened?", style=discord.TextStyle.paragraph, min_length=10, max_length=1000, placeholder="e.g. My hero fell through the map")
+    steps = discord.ui.TextInput(label="How do we make it happen again?", style=discord.TextStyle.paragraph, required=False, max_length=800, placeholder="1. Join  2. Pick Speedster  3. Dash into the wall")
+    proof = discord.ui.TextInput(label="Screenshot/video link (optional)", required=False, max_length=300)
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True)  # posting can be slow; Discord wants an answer in 3s
+        if time.time() - bug_last.get(interaction.user.id, 0) < BUG_COOLDOWN:  # re-check: several forms may be open at once
+            await tell(interaction, "You just reported a bug. Wait a few minutes before the next one.")
+            return
+        if not self.what.value.strip():
+            await tell(interaction, "Describe what happened.")
+            return
+        channel = discord.utils.get(interaction.guild.text_channels, name=BUG_CHANNEL)
+        if channel is None:
+            await tell(interaction, "There's no #" + BUG_CHANNEL + " channel. Tell an admin.")
+            return
+        embed = make_embed("🐛 Bug report", self.what.value.strip(), RED)
+        embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
+        if self.steps.value.strip():
+            embed.add_field(name="Steps", value=self.steps.value.strip()[:1024], inline=False)
+        if self.proof.value.strip():
+            embed.add_field(name="Proof", value=self.proof.value.strip()[:1024], inline=False)
+        bug_last[interaction.user.id] = time.time()  # set before the send so two forms submitted together can't both post
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException:
+            bug_last.pop(interaction.user.id, None)
+            await tell(interaction, "I can't post in " + channel.mention + ". Tell an admin.")
+            return
+        await interaction.followup.send(embed=make_embed("✅ Bug reported", "Thanks! The devs can see it in " + channel.mention + ".", GREEN), ephemeral=True)
+
+
+@bot.hybrid_command(description="Report a bug in the game")
+@commands.guild_only()
+async def bugreport(ctx):
+    if ctx.interaction is None:
+        await reply(ctx, make_embed("ℹ️ Use the slash command", "Type **/bugreport** to open the form.", GOLD))
+        return
+    wait = int(bug_last.get(ctx.author.id, 0) + BUG_COOLDOWN - time.time())
+    if wait > 0:
+        await reply(ctx, make_embed("⏳ Slow down", "You can report another bug in " + str(wait // 60 + 1) + " min.", GOLD), private=True)
+        return
+    await ctx.interaction.response.send_modal(BugModal())
 
 
 # ---------- USER INFO ----------

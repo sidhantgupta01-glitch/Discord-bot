@@ -8,7 +8,7 @@ os.chdir(tempfile.mkdtemp())  # never touch the real data files
 import bot  # noqa: E402
 import discord  # noqa: E402
 
-assert len(bot.bot.tree.get_commands()) == 29
+assert len(bot.bot.tree.get_commands()) == 30
 
 # safe saves + backup + corrupt restore
 assert bot.save_json("x.json", {"a": 1}) and bot.save_json("x.json", {"a": 2})
