@@ -95,4 +95,6 @@ async def _leave_tests():
 _save = bot.save_json
 asyncio.run(_leave_tests())
 bot.save_json = _save
+m = bot.BugModal()
+assert len(m.children) == 4 and m.upload.component.required is False
 print("ui ok")

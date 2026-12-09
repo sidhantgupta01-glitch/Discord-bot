@@ -2223,6 +2223,7 @@ class BugModal(SafeModal, title="🐛 Report a bug"):
     what = discord.ui.TextInput(label="What happened?", style=discord.TextStyle.paragraph, min_length=10, max_length=1000, placeholder="e.g. My hero fell through the map")
     steps = discord.ui.TextInput(label="How do we make it happen again?", style=discord.TextStyle.paragraph, required=False, max_length=800, placeholder="1. Join  2. Pick Speedster  3. Dash into the wall")
     proof = discord.ui.TextInput(label="Screenshot/video link (optional)", required=False, max_length=300)
+    upload = discord.ui.Label(text="Or upload screenshots/videos (optional)", component=discord.ui.FileUpload(required=False, max_values=3))
 
     async def on_submit(self, interaction):
         await interaction.response.defer(ephemeral=True)  # posting can be slow; Discord wants an answer in 3s
@@ -2236,18 +2237,38 @@ class BugModal(SafeModal, title="🐛 Report a bug"):
         if channel is None:
             await tell(interaction, "There's no #" + BUG_CHANNEL + " channel. Tell an admin.")
             return
+        bug_last[interaction.user.id] = time.time()  # stamp now so two forms submitted together can't both post
         embed = make_embed("🐛 Bug report", self.what.value.strip(), RED)
         embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
         if self.steps.value.strip():
             embed.add_field(name="Steps", value=self.steps.value.strip()[:1024], inline=False)
         if self.proof.value.strip():
             embed.add_field(name="Proof", value=self.proof.value.strip()[:1024], inline=False)
-        bug_last[interaction.user.id] = time.time()  # set before the send so two forms submitted together can't both post
+        # shortcut: bots may not get the boosted upload limit, so stay under the base 10MB
+        files, skipped, room = [], [], min(interaction.guild.filesize_limit, 10_000_000) - 100_000
+        for att in self.upload.component.values:
+            if att.size > room:
+                skipped.append(att.filename)
+                continue
+            try:
+                files.append(await att.to_file())
+                room -= att.size
+            except Exception:  # network errors too: skip the file, keep the report
+                skipped.append(att.filename)
+        if skipped:
+            embed.add_field(name="Skipped files (too big or failed)", value=", ".join(skipped)[:1024], inline=False)
         try:
-            await channel.send(embed=embed)
-        except discord.HTTPException:
+            try:
+                await channel.send(embed=embed, files=files)
+            except discord.HTTPException as e:
+                if not files or isinstance(e, discord.Forbidden):
+                    raise
+                embed.add_field(name="Files", value="Upload failed, so they were left out.", inline=False)
+                await channel.send(embed=embed)
+        except discord.HTTPException as e:
             bug_last.pop(interaction.user.id, None)
-            await tell(interaction, "I can't post in " + channel.mention + ". Tell an admin.")
+            why = "I'm not allowed to post in " if isinstance(e, discord.Forbidden) else "Discord wouldn't let me post in "
+            await tell(interaction, why + channel.mention + ". Tell an admin.")
             return
         await interaction.followup.send(embed=make_embed("✅ Bug reported", "Thanks! The devs can see it in " + channel.mention + ".", GREEN), ephemeral=True)
 
