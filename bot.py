@@ -2475,8 +2475,8 @@ class LeaveGiveawayView(SafeView):
         await interaction.response.edit_message(embed=make_embed("🎉 Giveaway", "You left the giveaway.", GREEN), view=None)
         schedule_count_edit(self.giveaway_message)
 
-    @discord.ui.button(label="Stay", style=discord.ButtonStyle.grey)
-    async def stay(self, interaction, button):
+        @discord.ui.button(label="Stay", style=discord.ButtonStyle.grey)
+        async def stay(self, interaction, button):
         self.stop()
         await interaction.response.edit_message(embed=make_embed("🎉 Giveaway", "You're still in. Good luck!", GREEN), view=None)
 
