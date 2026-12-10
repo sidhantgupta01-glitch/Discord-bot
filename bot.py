@@ -247,3 +247,2434 @@ class SafeModal(discord.ui.Modal):
 
 # ---------- SLASH COMMAND SYNC ----------
 slash_commands = []  # saved copy of the / commands, so new servers get them too
+synced_guilds = set()
+
+
+async def sync_guild(guild):
+    for cmd in slash_commands:
+        bot.tree.add_command(cmd, guild=guild, override=True)
+    cmds = await bot.tree.sync(guild=guild)
+    print("Synced", len(cmds), "slash commands to", guild.name)
+
+
+@bot.event
+async def on_ready():
+    print("Bot is online as", bot.user)
+    await bot.change_presence(activity=discord.Game(name="/help"))
+    while data_problems:
+        problem = data_problems.pop(0)
+        for guild in bot.guilds:
+            await log(guild, "⚠️ Data file problem", problem, RED)
+    for guild in bot.guilds:
+        if guild.id not in synced_guilds:
+            try:
+                await sync_guild(guild)
+                synced_guilds.add(guild.id)
+            except discord.HTTPException as e:
+                print("WARNING: couldn't sync commands to", guild.name, "-", repr(e))
+
+
+@bot.event
+async def on_guild_join(guild):
+    try:
+        await sync_guild(guild)
+        synced_guilds.add(guild.id)
+    except discord.HTTPException as e:
+        print("WARNING: couldn't sync commands to", guild.name, "-", repr(e))
+
+
+# ---------- WELCOME ----------
+@bot.event
+async def on_member_join(member):
+    channel = find_channel(member.guild, WELCOME_CHANNEL_ID, WELCOME_CHANNEL)
+    if channel is None:
+        print("WARNING: welcome channel not found in", member.guild.name)
+        return
+    verify = find_channel(member.guild, VERIFY_CHANNEL_ID, VERIFY_CHANNEL)
+    if verify is None:
+        print("WARNING: verify channel not found in", member.guild.name)
+    verify_text = verify.mention if verify else "#" + VERIFY_CHANNEL
+    embed = make_embed(
+        "👋 Welcome to " + member.guild.name + "!",
+        "Hey " + member.mention + ", glad you're here!\n\n"
+        "✅ **Step 1:** Verify in " + verify_text
+        + ("\n🎮 **Step 2:** [Play the game](" + GAME_LINK + ")" if GAME_READY else ""),
+        GREEN,
+    )
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.add_field(name="Member", value="#" + str(member.guild.member_count))
+    try:
+        await channel.send(content=member.mention, embed=embed)
+    except discord.HTTPException:
+        print("WARNING: can't post in the welcome channel")
+
+
+# ---------- HELP ----------
+HELP = {
+    "🎮 General": [("game", "Link to our Roblox game"), ("suggest", "Suggest an idea"), ("bugreport", "Report a game bug"), ("rank", "Your level and XP"), ("leaderboard", "Top 10 members")],
+    "🕹️ Games": [("trivia", "Endless trivia, pick any topic"), ("triviatop", "Best trivia streaks"), ("guess", "Guess the number 1-50")],
+    "🛡️ Moderation": [("warn", "Warn a member"), ("warnings", "See someone's warnings"), ("delwarn", "Delete one warning by number"), ("clearwarns", "Remove all of someone's warnings"), ("userinfo", "Info card for a member"),
+                      ("timeout", "Timeout a member"), ("untimeout", "Remove a member's timeout"),
+                      ("kick", "Kick a member"), ("ban", "Ban a member"), ("clear", "Delete messages"), ("lock", "Lock this channel"), ("unlock", "Unlock this channel")],
+    "🎫 Tickets (Staff)": [("add", "Add a member to this ticket"), ("remove", "Remove a member from this ticket")],
+    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("rolespanel", "Post the ping-role buttons"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules"), ("giveaway", "Start a giveaway"), ("endgiveaway", "End a giveaway early")],
+}
+
+
+@bot.hybrid_command(description="Show all bot commands")
+async def help(ctx):
+    perms = ctx.author.guild_permissions if ctx.guild else None
+    is_mod = perms and (perms.kick_members or perms.ban_members or perms.manage_messages or perms.manage_channels or perms.moderate_members)
+    embed = make_embed("📖 Commands", "Type `/` and pick a command, or use `!` before it.", BLUE)
+    for section, cmds in HELP.items():
+        if section == "🛡️ Moderation" and not is_mod:
+            continue
+        if section == "🎫 Tickets (Staff)" and not is_staff(ctx.author):
+            continue
+        if section == "⚙️ Admin" and not (perms and perms.administrator):
+            continue
+        embed.add_field(name=section, value="\n".join("`/" + c + "` — " + d for c, d in cmds), inline=False)
+    if bot.user:
+        embed.set_thumbnail(url=bot.user.display_avatar.url)
+    await reply(ctx, embed, private=True)
+
+
+# ---------- FUN / INFO ----------
+@bot.hybrid_command(description="Check the bot is online (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def ping(ctx):
+    ms = round(bot.latency * 1000)
+    await reply(ctx, make_embed("🟢 Online", "Bot is running. Latency: **" + str(ms) + " ms**", GREEN), private=True)
+
+
+@bot.hybrid_command(description="Get the link to our Roblox game")
+async def game(ctx):
+    if not GAME_READY:
+        await ctx.send(embed=make_embed("🎮 Coming soon", "The game isn't out yet. Stay tuned for the launch!", GOLD))
+        return
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Play now", emoji="🎮", url=GAME_LINK))
+    await ctx.send(embed=make_embed("🎮 Play the game", "Click the button to jump in!", GREEN), view=view)
+
+
+# ---------- SAFETY / SCAM FILTER ----------
+URL_RE = re.compile(r"https?://[^\s<>()\"']+", re.IGNORECASE)
+SAFE_DOMAINS = (
+    "roblox.com", "rbxcdn.com", "robloxlabs.com",
+    "discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "discordstatus.com", "discord.new",
+    "youtube.com", "youtu.be", "twitch.tv", "twitter.com", "x.com", "reddit.com",
+    "fandom.com", "wikipedia.org", "github.com", "tiktok.com", "imgur.com", "tenor.com", "giphy.com",
+)
+SCAM_HOST_TOKENS = (
+    "robiox", "robl0x", "r0blox", "roblex", "roblux", "robox",
+    "freerobux", "free-robux", "getrobux", "robuxfree", "robux-free",
+    "dlscord", "discorcl", "discrod", "disc0rd", "discord-nitro", "discordnitro",
+    "freenitro", "free-nitro", "nitro-free", "nitrofree",
+    "steancommunity", "stearncommunity", "steamcommunity-",
+)
+SCAM_PHRASES = (
+    "free robux", "claim robux", "free nitro", "claim your nitro", "airdrop nitro", "discord nitro gift",
+)
+
+
+def is_safe_domain(host):
+    return any(host == d or host.endswith("." + d) for d in SAFE_DOMAINS)
+
+
+BARE_HOST_RE = re.compile(r"(?<![\w@.-])((?:[a-z0-9-]+\.)+[a-z]{2,})(?![\w-])", re.IGNORECASE)
+
+MASKED_LINK_RE = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
+
+
+def scam_reason(content):
+    """Returns a short reason string if the message looks like a scam/phishing link, else None."""
+    # links typed without https:// (e.g. "robiox.com/login") - only the known scam spellings, to avoid false alarms
+    for host in BARE_HOST_RE.findall(content):
+        host = host.lower()
+        if not is_safe_domain(host) and any(tok in host for tok in SCAM_HOST_TOKENS):
+            return "suspicious scam domain (`" + host.replace(".", "[.]") + "`)"
+    # masked links: [roblox.com/login](https://evil.site)
+    for label, target in MASKED_LINK_RE.findall(content):
+        host = (urllib.parse.urlparse(target).hostname or "").lower().rstrip(".")
+        if any(k in label.lower() for k in ("roblox", "discord")) and not is_safe_domain(host):
+            return "masked fake link"
+    urls = URL_RE.findall(content)
+    if not urls:
+        return None
+    lower = content.lower()
+    has_unsafe_link = False
+    for raw_url in urls:
+        parsed = urllib.parse.urlparse(raw_url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host:
+            continue
+        if "@" in parsed.netloc and any(k in parsed.netloc.lower() for k in ("roblox", "discord")):
+            return "spoofed login link"
+        if is_safe_domain(host):
+            continue
+        has_unsafe_link = True
+        if any(tok in host for tok in SCAM_HOST_TOKENS):
+            return "suspicious scam domain (`" + host.replace(".", "[.]") + "`)"
+        if "roblox" in host or "discord" in host:
+            return "fake Roblox/Discord domain (`" + host.replace(".", "[.]") + "`)"
+    if has_unsafe_link and any(p in lower for p in SCAM_PHRASES):
+        return "scam phrase with external link"
+    return None
+
+
+def defang(text):
+    return URL_RE.sub(lambda m: m.group(0).replace(".", "[.]"), text)[:500]
+
+
+# ---------- MODERATION ----------
+def can_punish(ctx, member):
+    """Returns an error message, or None if it's allowed."""
+    if member == ctx.author:
+        return "You can't do that to yourself."
+    if member == ctx.guild.owner:
+        return "You can't do that to the server owner."
+    if member.top_role >= ctx.author.top_role and ctx.author != ctx.guild.owner:
+        return "That person's role is the same as or higher than yours."
+    if member.top_role >= ctx.guild.me.top_role:
+        return "My role is below theirs. Move my role higher in Server Settings → Roles."
+    return None
+
+
+@bot.hybrid_command(description="Kick a member")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def kick(ctx, member: discord.Member, *, reason: str = "No reason"):
+    reason = reason[:400]  # Discord limit is 512
+    problem = can_punish(ctx, member)
+    if problem:
+        await reply(ctx, make_embed("❌ Can't kick", problem, RED), private=True)
+        return
+    try:
+        await member.kick(reason=str(ctx.author) + ": " + reason)
+    except discord.Forbidden:
+        await reply(ctx, make_embed("❌ Missing permission", "I don't have permission to kick members.", RED), private=True)
+        return
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Error", "Discord didn't accept that kick. Try again in a moment.", RED), private=True)
+        return
+    embed = make_embed("👢 Member kicked", member.mention + " was kicked.", RED)
+    embed.add_field(name="Reason", value=reason)
+    embed.add_field(name="By", value=ctx.author.mention)
+    await reply(ctx, embed)
+    await log(ctx.guild, "👢 Kick", str(member) + " (" + str(member.id) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, RED)
+
+
+@bot.hybrid_command(description="Ban a member")
+@commands.guild_only()
+@commands.has_permissions(ban_members=True)
+@discord.app_commands.default_permissions(ban_members=True)
+async def ban(ctx, member: discord.Member, *, reason: str = "No reason"):
+    reason = reason[:400]  # Discord limit is 512
+    problem = can_punish(ctx, member)
+    if problem:
+        await reply(ctx, make_embed("❌ Can't ban", problem, RED), private=True)
+        return
+    try:
+        await member.ban(reason=str(ctx.author) + ": " + reason)
+    except discord.Forbidden:
+        await reply(ctx, make_embed("❌ Missing permission", "I don't have permission to ban members.", RED), private=True)
+        return
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Error", "Discord didn't accept that ban. Try again in a moment.", RED), private=True)
+        return
+    embed = make_embed("🔨 Member banned", member.mention + " was banned.", RED)
+    embed.add_field(name="Reason", value=reason)
+    embed.add_field(name="By", value=ctx.author.mention)
+    await reply(ctx, embed)
+    await log(ctx.guild, "🔨 Ban", str(member) + " (" + str(member.id) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, RED)
+
+
+@bot.hybrid_command(description="Timeout a member so they can't talk (in minutes)")
+@commands.guild_only()
+@commands.has_permissions(moderate_members=True)
+@discord.app_commands.default_permissions(moderate_members=True)
+async def timeout(ctx, member: discord.Member, minutes: int, *, reason: str = "No reason"):
+    reason = reason[:400]
+    if minutes < 1 or minutes > 40320:
+        await reply(ctx, make_embed("❌ Invalid duration", "Pick a duration from 1 to 40,320 minutes (28 days).", RED), private=True)
+        return
+    problem = can_punish(ctx, member)
+    if problem:
+        await reply(ctx, make_embed("❌ Can't timeout", problem, RED), private=True)
+        return
+    if member.guild_permissions.administrator:
+        await reply(ctx, make_embed("❌ Can't timeout", "Discord doesn't allow timing out administrators.", RED), private=True)
+        return
+    try:
+        await member.timeout(datetime.timedelta(minutes=minutes), reason=str(ctx.author) + ": " + reason)
+    except discord.Forbidden:
+        await reply(ctx, make_embed("❌ Missing permission", "I don't have permission to timeout members.", RED), private=True)
+        return
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Error", "Discord didn't accept that timeout. Try again in a moment.", RED), private=True)
+        return
+    dur = format_duration(minutes)
+    embed = make_embed("⏳ Member timed out", member.mention + " was timed out for **" + dur + "**.", GOLD)
+    embed.add_field(name="Reason", value=reason)
+    embed.add_field(name="By", value=ctx.author.mention)
+    await reply(ctx, embed)
+    try:
+        await member.send(embed=make_embed("⏳ You were timed out in " + ctx.guild.name, "Duration: **" + dur + "**\nReason: " + reason, GOLD))
+    except discord.HTTPException:
+        pass
+    await log(ctx.guild, "⏳ Timeout", str(member) + " (" + str(member.id) + ")\nDuration: " + dur + "\nBy: " + ctx.author.mention + "\nReason: " + reason, GOLD)
+
+
+@bot.hybrid_command(description="Remove a timeout from a member")
+@commands.guild_only()
+@commands.has_permissions(moderate_members=True)
+@discord.app_commands.default_permissions(moderate_members=True)
+async def untimeout(ctx, member: discord.Member, *, reason: str = "No reason"):
+    reason = reason[:400]
+    if not member.is_timed_out():
+        await reply(ctx, make_embed("❌ Not timed out", member.mention + " isn't currently timed out.", RED), private=True)
+        return
+    problem = can_punish(ctx, member)
+    if problem:
+        await reply(ctx, make_embed("❌ Can't remove timeout", problem, RED), private=True)
+        return
+    try:
+        await member.timeout(None, reason=str(ctx.author) + ": " + reason)
+    except discord.Forbidden:
+        await reply(ctx, make_embed("❌ Missing permission", "I don't have permission to remove timeouts.", RED), private=True)
+        return
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Error", "Discord didn't accept that change. Try again in a moment.", RED), private=True)
+        return
+    embed = make_embed("✅ Timeout removed", member.mention + " can talk again.", GREEN)
+    embed.add_field(name="By", value=ctx.author.mention)
+    await reply(ctx, embed)
+    await log(ctx.guild, "✅ Untimeout", str(member) + " (" + str(member.id) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, GREEN)
+
+
+@bot.hybrid_command(description="Delete messages (1-100)")
+@commands.guild_only()
+@commands.has_permissions(manage_messages=True)
+@discord.app_commands.default_permissions(manage_messages=True)
+async def clear(ctx, amount: int):
+    if amount < 1 or amount > 100:
+        await reply(ctx, make_embed("❌ Invalid amount", "Pick a number from 1 to 100.", RED), private=True)
+        return
+    me_perms = ctx.channel.permissions_for(ctx.guild.me)
+    if not (me_perms.manage_messages and me_perms.read_message_history):
+        await reply(ctx, make_embed("❌ Missing permission", "I need **Manage Messages** and **Read Message History** in this channel.", RED), private=True)
+        return
+    try:
+        if ctx.interaction:  # used as /clear
+            await ctx.defer(ephemeral=True)
+            deleted = await ctx.channel.purge(limit=amount)
+            count = len(deleted)
+            await ctx.send(embed=make_embed("🧹 Cleared", "Deleted " + str(count) + " messages.", GREEN), ephemeral=True)
+        else:  # used as !clear (+1 also deletes the !clear message)
+            deleted = await ctx.channel.purge(limit=amount + 1)
+            count = max(0, len(deleted) - 1)
+            await ctx.send(embed=make_embed("🧹 Cleared", "Deleted " + str(count) + " messages.", GREEN), delete_after=3)
+    except discord.Forbidden:
+        await reply(ctx, make_embed("❌ Missing permission", "I couldn't delete messages in this channel.", RED), private=True)
+        return
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Error", "Discord couldn't delete those messages. Try a smaller amount.", RED), private=True)
+        return
+    await log(ctx.guild, "🧹 Clear", ctx.author.mention + " cleared **" + str(count) + "** message(s) in " + ctx.channel.mention)
+
+
+LOCK_FILE = "locks.json"
+locks = load_json(LOCK_FILE)  # {channel_id: {"send": ..., "threads": ..., "create_threads": ..., "staff_added": bool}}
+
+
+@bot.hybrid_command(description="Lock this channel so members can't talk")
+@commands.guild_only()
+@commands.has_permissions(manage_channels=True)
+@discord.app_commands.default_permissions(manage_channels=True)
+async def lock(ctx, *, reason: str = "No reason"):
+    await set_lock(ctx, True, reason[:400])
+
+
+@bot.hybrid_command(description="Unlock this channel")
+@commands.guild_only()
+@commands.has_permissions(manage_channels=True)
+@discord.app_commands.default_permissions(manage_channels=True)
+async def unlock(ctx):
+    await set_lock(ctx, False, "")
+
+
+LOCK_FIELDS = ("send_messages", "send_messages_in_threads", "create_public_threads")
+
+
+def lock_state(everyone_perms, staff_perms):
+    """What the channel looked like before locking (only the fields the lock changes)."""
+    return {
+        "send": everyone_perms.send_messages,
+        "threads": everyone_perms.send_messages_in_threads,
+        "create_threads": everyone_perms.create_public_threads,
+        "staff_added": staff_perms is not None and staff_perms.send_messages is None,
+    }
+
+
+def apply_unlock(everyone_perms, saved):
+    """Put the 3 lock fields back to exactly what they were. Other permissions are untouched."""
+    everyone_perms.send_messages = saved.get("send")
+    everyone_perms.send_messages_in_threads = saved.get("threads")
+    everyone_perms.create_public_threads = saved.get("create_threads")
+    return everyone_perms
+
+
+async def set_lock(ctx, locked, reason):
+    if not isinstance(ctx.channel, discord.TextChannel):
+        await reply(ctx, make_embed("❌ Not supported", "You can only lock or unlock regular text channels.", RED), private=True)
+        return
+    if not ctx.channel.permissions_for(ctx.guild.me).manage_roles:
+        await reply(ctx, make_embed("❌ Missing permission", "I need **Manage Permissions** in this channel (or **Manage Roles**).", RED), private=True)
+        return
+
+    everyone = ctx.guild.default_role
+    original_everyone = ctx.channel.overwrites_for(everyone)  # untouched copy, for rollback
+    perms = ctx.channel.overwrites_for(everyone)
+    cid = str(ctx.channel.id)
+    saved = locks.get(cid) if isinstance(locks.get(cid), dict) else None
+    staff = staff_role(ctx.guild)
+    who = str(ctx.author) + ": "
+
+    if locked:
+        if perms.send_messages is False:
+            await reply(ctx, make_embed("ℹ️ Already locked", "This channel is already locked (or read-only).", GOLD), private=True)
+            return
+        staff_perms = ctx.channel.overwrites_for(staff) if staff else None
+        state = lock_state(perms, staff_perms)
+        # 1) save the original state FIRST, so it can't be lost
+        locks[cid] = state
+        if not save_json(LOCK_FILE, locks):
+            locks.pop(cid, None)
+            await reply(ctx, make_embed("❌ Not locked", SAVE_FAILED, RED), private=True)
+            return
+        # 2) change permissions; if anything fails, undo
+        for field in LOCK_FIELDS:
+            setattr(perms, field, False)
+        step = "everyone"
+        try:
+            await ctx.channel.set_permissions(everyone, overwrite=perms, reason=who + reason)
+            step = "staff"
+            if state["staff_added"]:  # staff can still talk, unless an admin blocked them here on purpose
+                staff_perms.send_messages = True
+                await ctx.channel.set_permissions(staff, overwrite=staff_perms, reason=who + "lock (staff can still talk)")
+        except discord.HTTPException as e:
+            rolled_back = True
+            if step == "staff":
+                try:
+                    await ctx.channel.set_permissions(everyone, overwrite=None if original_everyone.is_empty() else original_everyone, reason="lock failed, undoing")
+                except discord.HTTPException:
+                    rolled_back = False
+            if rolled_back:
+                locks.pop(cid, None)
+                save_json(LOCK_FILE, locks)
+                text = "I couldn't change this channel's permissions, so nothing was changed."
+            else:
+                text = "Locking failed halfway and I couldn't undo it. Run `/unlock` to restore the original permissions."
+            if isinstance(e, discord.Forbidden):
+                text += " My role may be too low."
+            await reply(ctx, make_embed("❌ Lock failed", text, RED), private=True)
+            return
+        embed = make_embed("🔒 Channel locked", "Only staff can talk here for now.\nReason: " + reason, RED)
+    else:
+        if saved is None:
+            if perms.send_messages is not False:
+                await reply(ctx, make_embed("ℹ️ Not locked", "This channel isn't locked.", GOLD), private=True)
+            else:
+                await reply(ctx, make_embed(
+                    "❌ Can't unlock safely",
+                    "This channel is read-only, but I have no saved record of locking it (it was made read-only by hand, "
+                    "or the record was lost). I won't guess the old permissions. Change them in **Edit Channel → Permissions**.",
+                    RED), private=True)
+            return
+        apply_unlock(perms, saved)
+        try:
+            await ctx.channel.set_permissions(everyone, overwrite=None if perms.is_empty() else perms, reason=who + "unlock")
+            if saved.get("staff_added") and staff:
+                staff_perms = ctx.channel.overwrites_for(staff)
+                if staff_perms.send_messages is True:
+                    staff_perms.send_messages = None
+                    await ctx.channel.set_permissions(staff, overwrite=None if staff_perms.is_empty() else staff_perms, reason=who + "unlock")
+        except discord.HTTPException as e:
+            text = "I couldn't restore this channel's permissions. The saved copy is kept, so try `/unlock` again."
+            if isinstance(e, discord.Forbidden):
+                text += " My role may be too low."
+            await reply(ctx, make_embed("❌ Unlock failed", text, RED), private=True)
+            return
+        locks.pop(cid, None)
+        embed = make_embed("🔓 Channel unlocked", "Everyone can talk again.", GREEN)
+        if not save_json(LOCK_FILE, locks):
+            embed.description += "\n⚠️ The channel is unlocked, but I couldn't update my saved lock list."
+
+    await reply(ctx, embed)
+    await log(ctx.guild, embed.title, ctx.channel.mention + " by " + ctx.author.mention + ("\nReason: " + reason if locked else ""))
+
+
+# ---------- WARNINGS ----------
+WARN_FILE = "warns.json"
+warns = load_json(WARN_FILE)  # {guild_id: {user_id: [{"by":..., "reason":..., "time":...}]}}
+
+
+def user_warn_list(guild_id, user_id, create=False):
+    """Get a member's warning list, fixing broken data instead of crashing."""
+    g = warns.get(str(guild_id))
+    if not isinstance(g, dict):
+        if not create:
+            return []
+        g = warns[str(guild_id)] = {}
+    lst = g.get(str(user_id))
+    if not isinstance(lst, list):
+        if not create:
+            return []
+        lst = g[str(user_id)] = []
+    return lst
+
+
+def warn_line(i, w):
+    reason = str(w.get("reason", "No reason"))[:350]
+    by = w.get("by")
+    when = w.get("time")
+    text = "**" + str(i) + ".** " + reason
+    if isinstance(by, int) and not isinstance(by, bool) or (isinstance(by, str) and by.isascii() and by.isdigit()):
+        text += " — <@" + str(by) + ">"
+    if isinstance(when, (int, float)) and not isinstance(when, bool):
+        text += " <t:" + str(int(when)) + ":R>"
+    return text
+
+
+@bot.hybrid_command(description="Warn a member")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def warn(ctx, member: discord.Member, *, reason: str = "No reason"):
+    reason = reason[:400]
+    problem = can_punish(ctx, member)
+    if problem:
+        await reply(ctx, make_embed("❌ Can't warn", problem, RED), private=True)
+        return
+    user_warns = user_warn_list(ctx.guild.id, member.id, create=True)
+    user_warns.append({"by": ctx.author.id, "reason": reason, "time": int(time.time())})
+    if not save_json(WARN_FILE, warns):
+        user_warns.pop()
+        await reply(ctx, make_embed("❌ Warning not saved", SAVE_FAILED, RED), private=True)
+        return
+    embed = make_embed("⚠️ Member warned", member.mention + " now has **" + str(len(user_warns)) + "** warning(s).", GOLD)
+    embed.add_field(name="Reason", value=reason)
+    embed.add_field(name="By", value=ctx.author.mention)
+    await reply(ctx, embed)
+    try:
+        await member.send(embed=make_embed("⚠️ You were warned in " + ctx.guild.name, "Reason: " + reason, GOLD))
+    except discord.HTTPException:
+        pass  # their DMs are closed
+    await log(ctx.guild, "⚠️ Warn", member.mention + " (warning #" + str(len(user_warns)) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, GOLD)
+
+
+@bot.hybrid_command(description="See a member's warnings")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def warnings(ctx, member: discord.Member):
+    good = [w for w in user_warn_list(ctx.guild.id, member.id) if isinstance(w, dict)]
+    total = len(good)
+    start = max(0, total - 10)
+    header = "*Showing last 10 of " + str(total) + " warnings*\n\n" if total > 10 else ""
+    lines = []
+    used = len(header)
+    for i, w in enumerate(good[start:]):
+        line = warn_line(start + i + 1, w)
+        if used + len(line) + 1 > 4000:
+            lines.append("*(truncated — too long to display all)*")
+            break
+        lines.append(line)
+        used += len(line) + 1
+    desc = (header + "\n".join(lines)) if lines else "No warnings. 🎉"
+    embed = make_embed("⚠️ Warnings for " + member.display_name, desc, GOLD)
+    await reply(ctx, embed, private=True)
+
+
+@bot.hybrid_command(description="Delete one warning by its number")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def delwarn(ctx, member: discord.Member, number: int):
+    problem = can_punish(ctx, member)
+    if problem:
+        await reply(ctx, make_embed("❌ Can't do that", problem, RED), private=True)
+        return
+    user_warns = user_warn_list(ctx.guild.id, member.id)
+    good_indices = [idx for idx, w in enumerate(user_warns) if isinstance(w, dict)]
+    if number < 1 or number > len(good_indices):
+        await reply(ctx, make_embed("❌ Invalid warning number", member.mention + " has **" + str(len(good_indices)) + "** warning(s). Use `/warnings` to see the numbers.", RED), private=True)
+        return
+    idx = good_indices[number - 1]
+    removed = user_warns.pop(idx)
+    if not save_json(WARN_FILE, warns):
+        user_warns.insert(idx, removed)
+        await reply(ctx, make_embed("❌ Not removed", SAVE_FAILED, RED), private=True)
+        return
+    reason = str(removed.get("reason", "No reason"))[:200]
+    await reply(ctx, make_embed("✅ Warning removed", "Removed warning **#" + str(number) + "** from " + member.mention + ":\n> " + reason, GREEN), private=True)
+    await log(ctx.guild, "✅ Warning deleted", member.mention + " (warning #" + str(number) + ")\nBy: " + ctx.author.mention + "\nOriginal reason: " + reason, GREEN)
+
+
+@bot.hybrid_command(description="Remove all of a member's warnings")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def clearwarns(ctx, member: discord.Member):
+    problem = can_punish(ctx, member)
+    if problem:
+        await reply(ctx, make_embed("❌ Can't do that", problem, RED), private=True)
+        return
+    g = warns.get(str(ctx.guild.id))
+    old = g.pop(str(member.id), None) if isinstance(g, dict) else None
+    if not save_json(WARN_FILE, warns):
+        if old is not None:
+            g[str(member.id)] = old
+        await reply(ctx, make_embed("❌ Not cleared", SAVE_FAILED, RED), private=True)
+        return
+    await reply(ctx, make_embed("✅ Warnings cleared", member.mention + " has a clean record.", GREEN), private=True)
+    await log(ctx.guild, "✅ Warnings cleared", member.mention + "\nBy: " + ctx.author.mention, GREEN)
+
+
+async def remove_old_panel(channel, title):
+    """Delete the bot's previous panel with this title in the channel, so there's only one."""
+    try:
+        async for msg in channel.history(limit=200):
+            if msg.author == bot.user and msg.embeds and msg.embeds[0].title == title:
+                try:
+                    bot_deleted.add(msg.id)
+                    await msg.delete()
+                except discord.HTTPException:
+                    pass  # skip this one, keep checking the rest
+    except discord.HTTPException:
+        pass  # can't read history here
+
+
+# ---------- VERIFICATION ----------
+class VerifyView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Verify", emoji="✅", style=discord.ButtonStyle.green, custom_id="verify")
+    async def verify(self, interaction, button):
+        role = find_role(interaction.guild, AUTO_ROLE_ID, AUTO_ROLE)
+        if role is None:
+            await interaction.response.send_message(embed=make_embed("❌ Error", "The " + AUTO_ROLE + " role doesn't exist. Tell an admin.", RED), ephemeral=True)
+            return
+        if role in interaction.user.roles:
+            await interaction.response.send_message(embed=make_embed("✅ Already verified", "You already have access.", GREEN), ephemeral=True)
+            return
+        try:
+            await interaction.user.add_roles(role, reason="Verified")
+        except discord.Forbidden:
+            await interaction.response.send_message(embed=make_embed("❌ Error", "My role is below " + AUTO_ROLE + ". Tell an admin to move my role higher.", RED), ephemeral=True)
+            return
+        await interaction.response.send_message(embed=make_embed("🎉 Verified!", "Welcome! You can now see the whole server.", GREEN), ephemeral=True)
+
+
+@bot.hybrid_command(description="Post the verify button (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def verifypanel(ctx):
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
+    embed = make_embed(
+        "✅ Verification",
+        "Welcome to **" + ctx.guild.name + "**!\n\nClick **Verify** below to unlock the server.",
+        GREEN,
+    )
+    if ctx.guild.icon:
+        embed.set_thumbnail(url=ctx.guild.icon.url)
+    await remove_old_panel(ctx.channel, embed.title)
+    try:
+        await ctx.channel.send(embed=embed, view=VerifyView())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
+        return
+    if ctx.interaction:
+        await ctx.send("Panel posted.", ephemeral=True)
+
+
+# ---------- PING ROLES ----------
+PING_ROLES = {"pingrole:ann": "Announcements 📢", "pingrole:upd": "Updates 🛠️", "pingrole:evt": "Events 🎉"}
+
+
+class LeaveRoleView(SafeView):
+    def __init__(self, role):
+        super().__init__(timeout=30)
+        self.role = role
+        self.interaction = None
+
+    async def on_timeout(self):
+        if self.interaction:
+            try:
+                await self.interaction.edit_original_response(
+                    embed=make_embed(
+                        "⏰ Timed out",
+                        "You still have the **" + self.role.name + "** role.",
+                        GOLD
+                    ),
+                    view=None
+                )
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Yes, remove", emoji="🗑️", style=discord.ButtonStyle.red)
+    async def leave(self, interaction, button):
+        self.stop()
+
+        if self.role not in interaction.user.roles:
+            await interaction.response.edit_message(
+                embed=make_embed("ℹ️ Already removed", "You no longer have this role.", GOLD),
+                view=None
+            )
+            return
+
+        try:
+            await interaction.user.remove_roles(
+                self.role,
+                reason="Ping role opt-out"
+            )
+        except discord.Forbidden:
+            await interaction.response.edit_message(
+                embed=make_embed("❌ Error", "I can't remove this role. Tell an admin.", RED),
+                view=None
+            )
+            return
+        except discord.HTTPException:
+            await interaction.response.edit_message(
+                embed=make_embed("❌ Error", "Discord couldn't remove the role. Try again.", RED),
+                view=None
+            )
+            return
+
+        await interaction.response.edit_message(
+            embed=make_embed(
+                "🔔 Ping roles",
+                "You've removed **" + self.role.name + "**.",
+                GREEN
+            ),
+            view=None
+        )
+
+    @discord.ui.button(label="Stay", emoji="✅", style=discord.ButtonStyle.grey)
+    async def stay(self, interaction, button):
+        self.stop()
+        await interaction.response.edit_message(
+            embed=make_embed(
+                "🔔 Ping roles",
+                "You're keeping **" + self.role.name + "**. Good choice!",
+                GREEN
+            ),
+            view=None
+        )
+
+
+
+class PingRolesView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+        for cid, name in PING_ROLES.items():
+            button = discord.ui.Button(
+                label=name,
+                style=discord.ButtonStyle.blurple,
+                custom_id=cid
+            )
+            button.callback = self.toggle
+            self.add_item(button)
+
+    async def toggle(self, interaction):
+        name = PING_ROLES[interaction.data["custom_id"]]
+        role = discord.utils.get(interaction.guild.roles, name=name)
+
+        if role is None:
+            await tell(interaction, "The " + name + " role doesn't exist. Tell an admin.")
+            return
+
+        has = role in interaction.user.roles
+
+        if has:
+            view = LeaveRoleView(role)
+            await interaction.response.send_message(
+                embed=make_embed(
+                    "⚠️ Remove this role?",
+                    "Are you sure you want to remove **" + name + "**?\n\n"
+                    "You will no longer receive notifications for this role.",
+                    GOLD
+                ),
+                view=view,
+                ephemeral=True
+            )
+            view.interaction = interaction
+            return
+
+        try:
+            await interaction.user.add_roles(role, reason="Ping role button")
+        except discord.Forbidden:
+            await tell(interaction, "My role is below " + name + ". Tell an admin to move my role higher.")
+            return
+        except discord.HTTPException:
+            await tell(interaction, "Discord couldn't give you this role. Try again.")
+            return
+
+        await interaction.response.send_message(
+            embed=make_embed("🔔 Ping roles", "Added " + name + "!", GREEN),
+            ephemeral=True
+        )
+
+
+# ---------- TICKETS ----------
+opening_tickets = set()  # (guild_id, user_id) whose ticket is being made right now (stops double clicks)
+closing_tickets = set()  # channel IDs currently being closed
+
+TICKET_TYPES = {
+    "bug": ("🐛 Bug Report", "Report a bug or glitch"),
+    "report": ("🚨 Player Report", "Report a rule-breaker or exploiter"),
+    "appeal": ("⚖️ Ban Appeal", "Appeal a punishment"),
+    "help": ("❓ General Support", "Questions or anything else"),
+}
+
+
+def _digits(text):
+    text = text.strip()
+    return int(text) if text.isascii() and text.isdigit() else None
+
+
+def ticket_owner(channel):
+    """The ticket creator's ID, or None if this isn't one of the bot's ticket channels.
+    A ticket must: be a text channel, sit in the ticket category, be named ticket-<user id>,
+    and (if its topic has "ID: ...") the topic ID must match the name."""
+    if not isinstance(channel, discord.TextChannel):
+        return None
+    if channel.category is None or channel.category.name != TICKET_CATEGORY:
+        return None
+    if not channel.name.startswith("ticket-"):
+        return None
+    name_id = _digits(channel.name[7:])
+    if name_id is None:
+        return None
+    topic = channel.topic or ""
+    if "ID: " in topic:
+        topic_id = _digits(topic.rsplit("ID: ", 1)[1])
+        if topic_id is not None and topic_id != name_id:
+            return None  # name and topic disagree: don't trust it
+    return name_id
+
+
+def find_existing_ticket(guild, user_id):
+    return discord.utils.find(lambda c: ticket_owner(c) == user_id, guild.text_channels)
+
+
+def can_close(interaction):
+    """Ticket creator, Staff or admins can close."""
+    if is_staff(interaction.user):
+        return True
+    return ticket_owner(interaction.channel) == interaction.user.id
+
+
+NO_CLOSE = "Only the ticket creator, Staff or an admin can close this."
+
+
+TRANSCRIPT_DIR = "transcripts"  # local backup copy of every transcript
+TRANSCRIPT_DAYS = 30  # local copies older than this are deleted (the log channel keeps the real one)
+
+
+async def build_transcript(channel, closed_by):
+    """Text of the whole ticket (every message, oldest first). Returns (bytes, complete?)."""
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    lines = [
+        "Ticket Transcript: #" + channel.name,
+        "Topic: " + (channel.topic or "None"),
+        "Closed by: " + str(closed_by) + " (" + str(closed_by.id) + ")",
+        "Closed at: " + now,
+        "-" * 50,
+    ]
+    complete = True
+    count = 0
+    try:
+        async for msg in channel.history(limit=None, oldest_first=True):  # no cap: discord.py pages through it
+            count += 1
+            ts = msg.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+            text = msg.content or ""
+            if msg.embeds and not text:
+                titles = [e.title for e in msg.embeds if e.title]
+                if titles:
+                    text = "[Embed: " + ", ".join(titles) + "]"
+            if msg.attachments:
+                att = ", ".join(a.url for a in msg.attachments)
+                text = (text + " " if text else "") + "[Attachments: " + att + "]"
+            lines.append("[" + ts + "] " + str(msg.author) + " (" + str(msg.author.id) + "): " + (text or "[empty]"))
+    except discord.HTTPException as e:
+        complete = False
+        lines.append("[WARNING: INCOMPLETE TRANSCRIPT. Reading history failed after " + str(count) + " messages: " + repr(e) + "]")
+    lines.append("-" * 50)
+    lines.append(str(count) + " message(s)" + ("" if complete else " (INCOMPLETE)"))
+    return "\n".join(lines).encode("utf-8"), complete
+
+
+def backup_transcript(name, data):
+    """Save a copy on the host's disk. Returns the path, or None if it failed."""
+    try:
+        os.makedirs(TRANSCRIPT_DIR, exist_ok=True)
+        path = os.path.join(TRANSCRIPT_DIR, name + "-" + str(int(time.time())) + ".txt")
+        with open(path, "wb") as f:
+            f.write(data)
+    except OSError as e:
+        print("WARNING: couldn't back up transcript -", repr(e))
+        return None
+    cutoff = time.time() - TRANSCRIPT_DAYS * 86400
+    for old in os.listdir(TRANSCRIPT_DIR):
+        old = os.path.join(TRANSCRIPT_DIR, old)
+        try:
+            if old.endswith(".txt") and os.path.getmtime(old) < cutoff:
+                os.remove(old)
+        except OSError:
+            pass  # e.g. two tickets closing at once both deleting the same file
+    return path
+
+
+class ConfirmCloseView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=30)
+        self.interaction = None  # the one that showed this prompt, so it can be tidied when it expires
+
+    async def on_timeout(self):
+        if self.interaction:
+            try:
+                await self.interaction.edit_original_response(embed=make_embed("⏰ Timed out", "The ticket stays open. Click **Close Ticket** again if you still want to close it."), view=None)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Yes, close it", emoji="🔒", style=discord.ButtonStyle.red)
+    async def confirm(self, interaction, button):
+        if not can_close(interaction):
+            await interaction.response.edit_message(embed=make_embed("❌ Not allowed", NO_CLOSE, RED), view=None)
+            return
+        cid = interaction.channel.id
+        self.stop()  # stops the timeout from overwriting the result
+        if cid in closing_tickets:
+            await interaction.response.edit_message(embed=make_embed("🔒 Closing ticket...", "This ticket is already being closed.", RED), view=None)
+            return
+        closing_tickets.add(cid)
+        try:
+            await interaction.response.edit_message(embed=make_embed("🔒 Closing ticket...", "Saving transcript and deleting channel...", RED), view=None)
+            name = interaction.channel.name
+
+            async def keep_open(title, text):
+                try:
+                    await interaction.followup.send(embed=make_embed(title, text, RED), ephemeral=True)
+                except discord.HTTPException:
+                    pass
+
+            # 1) build the transcript and keep a local copy
+            data, complete = await build_transcript(interaction.channel, interaction.user)
+            if not complete:
+                await keep_open("❌ Ticket kept open", "I couldn't read the full message history, so I didn't delete anything. "
+                                "Check I have **Read Message History** here, then try closing again.")
+                return
+            backup_transcript(name, data)
+            # 2) deliver it to the log channel; only delete the ticket if that worked
+            file = discord.File(io.BytesIO(data), filename="transcript-" + name + ".txt")
+            delivered = await log(interaction.guild, "🔒 Ticket closed", "#" + name + " closed by " + interaction.user.mention, file=file)
+            if not delivered:
+                await keep_open("❌ Ticket kept open", "I couldn't post the transcript in the log channel (it's missing, or I can't send "
+                                "files there), so I didn't delete this ticket. Ask an admin to fix the log channel, then close again.")
+                return
+            # 3) now it's safe to delete
+            try:
+                await interaction.channel.delete(reason="Ticket closed by " + str(interaction.user))
+            except discord.NotFound:
+                return  # already deleted
+            except discord.Forbidden:
+                try:
+                    await interaction.followup.send(embed=make_embed("❌ Missing permission", "I can't delete this channel. Give me **Manage Channels**, then click **Close Ticket** again.", RED), ephemeral=True)
+                except discord.HTTPException:
+                    pass
+                return
+            except discord.HTTPException:
+                try:
+                    await interaction.followup.send(embed=make_embed("❌ Couldn't close", "Discord had a problem. Click **Close Ticket** again to retry.", RED), ephemeral=True)
+                except discord.HTTPException:
+                    pass
+                return
+        finally:
+            closing_tickets.discard(cid)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.grey)
+    async def cancel(self, interaction, button):
+        self.stop()
+        await interaction.response.edit_message(embed=make_embed("Cancelled", "The ticket stays open."), view=None)
+
+
+class CloseView(SafeView):
+    def __init__(self, claimed=False):
+        super().__init__(timeout=None)
+        if claimed:
+            self.claim.label = "Claimed"
+            self.claim.style = discord.ButtonStyle.green
+            self.claim.disabled = True
+
+    @discord.ui.button(label="Claim Ticket", emoji="✋", style=discord.ButtonStyle.blurple, custom_id="claim_ticket")
+    async def claim(self, interaction, button):
+        if not is_staff(interaction.user):
+            await interaction.response.send_message(embed=make_embed("❌ Not allowed", "Only Staff or admins can claim tickets.", RED), ephemeral=True)
+            return
+        msg = interaction.message
+        embed = msg.embeds[0].copy() if msg and msg.embeds else make_embed("🎫 Ticket opened")
+        if any(f.name == "Claimed by" for f in embed.fields):
+            await interaction.response.send_message(embed=make_embed("Already claimed", "This ticket has already been claimed.", GOLD), ephemeral=True)
+            return
+        embed.add_field(name="Claimed by", value=interaction.user.mention, inline=True)
+        await interaction.response.edit_message(embed=embed, view=CloseView(claimed=True))
+        try:
+            await interaction.channel.send(embed=make_embed("✋ Ticket claimed", interaction.user.mention + " is now handling this ticket.", GREEN))
+        except discord.HTTPException:
+            pass
+        await log(interaction.guild, "✋ Ticket claimed", interaction.channel.mention + " claimed by " + interaction.user.mention)
+
+    @discord.ui.button(label="Close Ticket", emoji="🔒", style=discord.ButtonStyle.red, custom_id="close_ticket")
+    async def close(self, interaction, button):
+        if not can_close(interaction):
+            await interaction.response.send_message(embed=make_embed("❌ Not allowed", NO_CLOSE, RED), ephemeral=True)
+            return
+        view = ConfirmCloseView()
+        await interaction.response.send_message(
+            embed=make_embed("Close this ticket?", "A transcript will be saved to logs and this channel will be deleted.", RED),
+            view=view,
+            ephemeral=True,
+        )
+        view.interaction = interaction
+
+
+async def create_ticket(interaction, guild, user, category_key, roblox_user, details):
+    def fail(title, text):
+        return interaction.followup.send(embed=make_embed(title, text, RED), ephemeral=True)
+
+    existing = find_existing_ticket(guild, user.id)
+    if existing:
+        await fail("You already have a ticket", "Go to " + existing.mention)
+        return
+
+    staff = staff_role(guild)
+    if staff is None:
+        await fail("❌ Tickets not set up", "The **" + STAFF_ROLE + "** role doesn't exist. Tell an admin.")
+        return
+    if not guild.me.guild_permissions.manage_channels:
+        await fail("❌ Missing permission", "I need **Manage Channels** to make tickets. Tell an admin.")
+        return
+
+    label = TICKET_TYPES.get(category_key, ("🎫 Support", ""))[0]
+    name = "ticket-" + str(user.id)
+
+    # only the user, staff, and the bot can see the channel
+    perms = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True, create_public_threads=False, create_private_threads=False),  # threads aren't in transcripts
+        staff: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True),
+    }
+    try:
+        category = discord.utils.get(guild.categories, name=TICKET_CATEGORY)
+        if category is None:
+            category = await guild.create_category(TICKET_CATEGORY)
+        topic = (label + " | Ticket for " + str(user) + " | ID: " + str(user.id))[:1024]
+        channel = await guild.create_text_channel(name, category=category, overwrites=perms, topic=topic)
+    except discord.Forbidden:
+        await fail("❌ Missing permission", "I couldn't make the ticket channel. Tell an admin to check my permissions.")
+        return
+    except discord.HTTPException:
+        await fail("❌ Couldn't create ticket", "Discord couldn't create the ticket channel (the support category may be full). Tell an admin.")
+        return
+
+    embed = make_embed(
+        label,
+        "Hi " + user.mention + "! Staff will reply soon.\nClick **Close Ticket** when you're done.",
+    )
+    embed.add_field(name="Opened by", value=user.mention, inline=True)
+    if roblox_user:
+        embed.add_field(name="Roblox Username", value=roblox_user, inline=True)
+    embed.add_field(name="Details", value=details[:1024], inline=False)
+    try:
+        await channel.send(content=user.mention + " " + staff.mention, embed=embed, view=CloseView())
+    except discord.HTTPException:
+        try:
+            await channel.delete(reason="Ticket setup failed")
+        except discord.HTTPException:
+            await fail("❌ Ticket setup failed", "I made " + channel.mention + " but couldn't post in it. Ask Staff to delete it.")
+            return
+        await fail("❌ Ticket setup failed", "I couldn't post in the ticket channel, so I removed it. Try again or tell an admin.")
+        return
+
+    await interaction.followup.send(embed=make_embed("✅ Ticket created", channel.mention, GREEN), ephemeral=True)
+    await log(guild, "🎫 Ticket opened", user.mention + " opened " + channel.mention + "\nCategory: " + label, GOLD)
+
+
+class TicketModal(SafeModal):
+    roblox_user = discord.ui.TextInput(label="Roblox username (optional)", required=False, max_length=50, placeholder="e.g. Builderman")
+    details = discord.ui.TextInput(label="How can we help?", style=discord.TextStyle.paragraph, max_length=1000, placeholder="Describe your issue in as much detail as you can...")
+
+    def __init__(self, category_key):
+        label = TICKET_TYPES.get(category_key, ("Open Ticket", ""))[0]
+        super().__init__(title=label[:45])
+        self.category_key = category_key
+
+    async def on_submit(self, interaction):
+        guild = interaction.guild
+        user = interaction.user
+        key = (guild.id, user.id)
+        if key in opening_tickets:
+            await interaction.response.send_message(embed=make_embed("⏳ Hold on", "Your ticket is already being made.", GOLD), ephemeral=True)
+            return
+        opening_tickets.add(key)
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await create_ticket(interaction, guild, user, self.category_key, self.roblox_user.value.strip(), self.details.value.strip())
+        finally:
+            opening_tickets.discard(key)
+
+
+class TicketCategorySelect(discord.ui.Select):
+    def __init__(self):
+        options = [discord.SelectOption(label=label, value=key, description=desc) for key, (label, desc) in TICKET_TYPES.items()]
+        super().__init__(placeholder="Choose a ticket category...", options=options)
+
+    async def callback(self, interaction):
+        if self.view:
+            self.view.stop()  # menu used: no "timed out" edit later
+        await interaction.response.send_modal(TicketModal(self.values[0]))
+
+
+class TicketCategoryView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=60)
+        self.interaction = None
+        self.add_item(TicketCategorySelect())
+
+    async def on_timeout(self):
+        if self.interaction:
+            try:
+                await self.interaction.edit_original_response(embed=make_embed("⏰ Timed out", "Click **Open Ticket** again to start over.", GOLD), view=None)
+            except discord.HTTPException:
+                pass
+
+
+class TicketView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Open Ticket", emoji="🎫", style=discord.ButtonStyle.blurple, custom_id="open_ticket")
+    async def open_ticket(self, interaction, button):
+        guild = interaction.guild
+        user = interaction.user
+        if (guild.id, user.id) in opening_tickets:
+            await interaction.response.send_message(embed=make_embed("⏳ Hold on", "Your ticket is already being made.", GOLD), ephemeral=True)
+            return
+        existing = find_existing_ticket(guild, user.id)
+        if existing:
+            await interaction.response.send_message(embed=make_embed("You already have a ticket", "Go to " + existing.mention, RED), ephemeral=True)
+            return
+        if staff_role(guild) is None:
+            await interaction.response.send_message(embed=make_embed("❌ Tickets not set up", "The **" + STAFF_ROLE + "** role doesn't exist. Tell an admin.", RED), ephemeral=True)
+            return
+        if not guild.me.guild_permissions.manage_channels:
+            await interaction.response.send_message(embed=make_embed("❌ Missing permission", "I need **Manage Channels** to make tickets. Tell an admin.", RED), ephemeral=True)
+            return
+        view = TicketCategoryView()
+        await interaction.response.send_message(
+            embed=make_embed("🎫 Open a Ticket", "Select the category that best fits your issue:", GOLD),
+            view=view,
+            ephemeral=True,
+        )
+        view.interaction = interaction
+
+
+@bot.hybrid_command(description="Add a member to this ticket (staff)")
+@commands.guild_only()
+async def add(ctx, member: discord.Member):
+    if ticket_owner(ctx.channel) is None:
+        await reply(ctx, make_embed("❌ Not a ticket", "Use this command inside a ticket channel.", RED), private=True)
+        return
+    if not is_staff(ctx.author):
+        await reply(ctx, make_embed("❌ Not allowed", "Only Staff or admins can add members to a ticket.", RED), private=True)
+        return
+    try:
+        await ctx.channel.set_permissions(member, view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Error", "I couldn't update permissions in this ticket.", RED), private=True)
+        return
+    await reply(ctx, make_embed("✅ Member added", member.mention + " was added to this ticket.", GREEN))
+    await log(ctx.guild, "🎫 Member added to ticket", member.mention + " added to " + ctx.channel.mention + " by " + ctx.author.mention)
+
+
+@bot.hybrid_command(description="Remove a member from this ticket (staff)")
+@commands.guild_only()
+async def remove(ctx, member: discord.Member):
+    owner_id = ticket_owner(ctx.channel)
+    if owner_id is None:
+        await reply(ctx, make_embed("❌ Not a ticket", "Use this command inside a ticket channel.", RED), private=True)
+        return
+    if not is_staff(ctx.author):
+        await reply(ctx, make_embed("❌ Not allowed", "Only Staff or admins can remove members from a ticket.", RED), private=True)
+        return
+    if member.id == owner_id or member == ctx.guild.me or is_staff(member):
+        await reply(ctx, make_embed("❌ Can't remove", "You can't remove the ticket creator, Staff, or the bot.", RED), private=True)
+        return
+    try:
+        await ctx.channel.set_permissions(member, overwrite=None)
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Error", "I couldn't update permissions in this ticket.", RED), private=True)
+        return
+    await reply(ctx, make_embed("✅ Member removed", member.mention + " was removed from this ticket.", GOLD))
+    await log(ctx.guild, "🎫 Member removed from ticket", member.mention + " removed from " + ctx.channel.mention + " by " + ctx.author.mention)
+
+
+@bot.hybrid_command(description="Post the ticket button (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def ticketpanel(ctx):
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
+    embed = make_embed(
+        "🎫 Support",
+        "Need help, found a bug or want to report someone?\n\nClick **Open Ticket** and pick a category to open a private channel with Staff.",
+        GOLD,
+    )
+    await remove_old_panel(ctx.channel, embed.title)
+    try:
+        await ctx.channel.send(embed=embed, view=TicketView())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
+        return
+    if ctx.interaction:
+        await ctx.send("Panel posted.", ephemeral=True)
+
+
+# ---------- RULES ----------
+LINE = "━━━━━━━━━━━━━━━━━━━━"
+RULES_PAGES = [
+    ("📜 SERVER RULES",
+     LINE + "\n**WELCOME TO OUR COMMUNITY!**\n"
+     "Please read and follow the rules below to ensure a safe and enjoyable environment for everyone.\n\n"
+     "**01 ・ 🤝 RESPECT EVERYONE**\n"
+     "- Treat all members respectfully.\n"
+     "- No harassment, bullying, discrimination or personal attacks.\n"
+     "- Avoid unnecessary arguments and drama.\n\n"
+     "**02 ・ 🚫 NO SPAM**\n"
+     "- No message flooding, excessive mentions or emoji spam.\n"
+     "- No unsolicited advertisements or self-promotion.\n"
+     "- Keep voice channels free of disruption.\n\n"
+     "**03 ・ 🔞 APPROPRIATE CONTENT**\n"
+     "- No NSFW, explicit or disturbing content.\n"
+     "- Keep usernames, avatars and statuses appropriate.\n\n"
+     "*Please read the remaining rules below.*"),
+    ("🔐 COMMUNITY GUIDELINES",
+     LINE + "\n**04 ・ 🔒 PRIVACY & SECURITY**\n"
+     "- Never share personal information without consent.\n"
+     "- No doxxing, phishing, scams or malicious links.\n"
+     "- Do not share private staff or development discussions.\n\n"
+     "**05 ・ 📢 CHANNEL ETIQUETTE**\n"
+     "- Use channels for their intended purposes.\n"
+     "- Read channel descriptions before posting.\n"
+     "- Keep discussions relevant.\n\n"
+     "**06 ・ 🎮 GAME INTEGRITY**\n"
+     "- No promoting cheats, exploits or malicious scripts.\n"
+     "- Report bugs and exploits to the development team.\n"
+     "- Do not abuse glitches or spread fake development information.\n\n"
+     "*Staff guidelines and enforcement follow below.*"),
+    ("🛡️ STAFF & ENFORCEMENT",
+     LINE + "\n**07 ・ 🛡️ RESPECT STAFF**\n"
+     "- Follow reasonable instructions from staff.\n"
+     "- No impersonating staff or team members.\n"
+     "- Disputes regarding moderation should be handled respectfully.\n\n"
+     "**08 ・ ⚠️ NO MALICIOUS ACTIVITY**\n"
+     "- No raid attempts or attempts to disrupt the server.\n"
+     "- No exploiting bots or Discord vulnerabilities.\n\n"
+     "**09 ・ 📌 DISCORD GUIDELINES**\n"
+     "- Follow Discord's Terms of Service and Community Guidelines.\n\n"
+     "**10 ・ ⚖️ RULE ENFORCEMENT**\n"
+     "- Violations may result in warnings, mutes, kicks or bans.\n"
+     "- Punishment evasion may result in further action.\n"
+     "- Staff reserve the right to handle situations not explicitly covered above.\n\n"
+     "**Thank you for being part of our community! ❤️**\n"
+     "By participating in this server, you agree to follow these rules."),
+]
+
+
+def rules_embeds():
+    out = []
+    for title, text in RULES_PAGES:
+        e = discord.Embed(title=title, description=text, color=BLUE, timestamp=discord.utils.utcnow())
+        e.set_footer(text="Hero Rush · Rules")
+        out.append(e)
+    return out
+
+
+@bot.hybrid_command(description="Post the server rules (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def rules(ctx):
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
+    await remove_old_panel(ctx.channel, RULES_PAGES[0][0])
+    try:
+        await ctx.channel.send(embeds=rules_embeds())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Couldn't post", "I need **Send Messages** and **Embed Links** in this channel.", RED), private=True)
+        return
+    if ctx.interaction:
+        await ctx.send("Rules posted.", ephemeral=True)
+
+
+
+# ---------- LEVELS / XP ----------
+XP_FILE = "levels.json"
+XP_COOLDOWN = 60  # seconds between XP gains per user (stops spam farming)
+
+
+def clean_levels(raw):
+    """Keep only valid data shaped like {guild_id: {user_id: {"xp": int, "level": int}}}."""
+    good = {}
+    if not isinstance(raw, dict):
+        return good
+    for gid, users in raw.items():
+        if not (str(gid).isascii() and str(gid).isdigit() and isinstance(users, dict)):
+            continue  # also drops the old global format (user IDs at the top)
+        for uid, d in users.items():
+            if not (str(uid).isascii() and str(uid).isdigit()) or not isinstance(d, dict):
+                continue
+            xp, lvl = d.get("xp"), d.get("level")
+            row = {"xp": xp, "level": lvl}
+            for k in ("last", "game_start", "game_xp"):  # cooldown / game-limit timers
+                v = d.get(k, 0)
+                row[k] = v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+            if (
+                isinstance(xp, int) and not isinstance(xp, bool)
+                and isinstance(lvl, int) and not isinstance(lvl, bool)
+                and xp >= 0 and lvl >= 0
+            ):
+                good.setdefault(str(gid), {})[str(uid)] = row
+    return good
+
+
+def load_levels():
+    return clean_levels(load_json(XP_FILE))  # bad/missing file = start fresh, never crash
+
+
+levels = load_levels()
+
+
+def save_levels():
+    # XP still counts in memory if this fails; the next successful save writes it
+    return save_json(XP_FILE, levels)
+
+
+def xp_needed(level):
+    return (level + 1) * 100  # level 0->1 = 100 XP, 1->2 = 200 XP, ...
+
+
+XP_SAVE_EVERY = 30  # seconds; chat XP is saved at most this often (game XP saves at once)
+last_xp_save = 0
+
+
+def xp_row(guild, member):
+    return levels.setdefault(str(guild.id), {}).setdefault(str(member.id), {"xp": 0, "level": 0, "last": 0})
+
+
+def add_xp(guild, member, amount, chat=False):
+    """Give XP. Returns the new level if they levelled up, else None."""
+    global last_xp_save
+    data = xp_row(guild, member)
+    data["xp"] += amount
+    if chat:
+        data["last"] = time.time()  # saved to file, so the cooldown survives restarts
+    up = None
+    while data["xp"] >= xp_needed(data["level"]):
+        data["xp"] -= xp_needed(data["level"])
+        data["level"] += 1
+        up = data["level"]
+    # shortcut: a crash or kill -9 (not a normal restart/stop) can lose up to XP_SAVE_EVERY seconds of chat XP
+    if not chat or up or time.time() - last_xp_save >= XP_SAVE_EVERY:
+        if save_levels():
+            last_xp_save = time.time()
+    return up
+
+
+GAME_XP_LIMIT = 150   # max XP from games per player...
+GAME_XP_WINDOW = 3600  # ...per hour (stops farming)
+
+
+def game_xp(guild, member, amount):
+    """Give game XP, capped per hour. Returns (xp actually given, new level or None)."""
+    data = xp_row(guild, member)
+    now = time.time()
+    if now - data.get("game_start", 0) >= GAME_XP_WINDOW:
+        data["game_start"], data["game_xp"] = now, 0
+    given = max(0, min(amount, GAME_XP_LIMIT - data.get("game_xp", 0)))
+    if given == 0:
+        return 0, None
+    data["game_xp"] = data.get("game_xp", 0) + given
+    return given, add_xp(guild, member, given)
+
+
+async def announce_level(channel, member, new_level):
+    if not new_level:
+        return
+    embed = make_embed("🎉 Level up!", member.mention + " reached **level " + str(new_level) + "**!", GOLD)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    try:
+        await channel.send(embed=embed)
+    except discord.HTTPException:
+        pass
+    asyncio.create_task(give_level_role(member, new_level))  # don't slow button replies
+
+
+# level -> role name (must match the Discord role names exactly)
+LEVEL_ROLES = {5: "Rookie 🌱", 10: "Sidekick 🦸", 25: "Hero ⚡", 50: "Legend 🔥", 75: "Mythic 👑", 100: "Immortal 🌌"}
+
+
+def level_role_name(level):
+    reached = [lvl for lvl in LEVEL_ROLES if lvl <= level]
+    return LEVEL_ROLES[max(reached)] if reached else None
+
+
+async def give_level_role(member, level):
+    """Give the highest level role reached and remove lower ones."""
+    name = level_role_name(level)
+    role = name and discord.utils.get(member.guild.roles, name=name)
+    if not role:
+        return
+    old = [r for r in member.roles if r.name in LEVEL_ROLES.values() and r != role]
+    try:
+        if role not in member.roles:
+            await member.add_roles(role, reason="Level " + str(level))
+        if old:
+            await member.remove_roles(*old, reason="New level role")
+    except discord.HTTPException:
+        print("WARNING: can't give level role", name, "- move my role above the level roles")
+
+
+def xp_text(given, wanted):
+    return "+" + str(given) + " XP" + (" (hourly game XP limit reached)" if given < wanted else "")
+
+
+def guild_ranking(guild):
+    """Leaderboard for this server only, current members only."""
+    users = levels.get(str(guild.id), {})
+    rows = [(uid, d) for uid, d in users.items() if guild.get_member(int(uid))]
+    return sorted(rows, key=lambda x: (x[1]["level"], x[1]["xp"]), reverse=True)
+
+
+def progress_bar(xp, needed, size=16):
+    """Smooth bar using partial blocks, e.g. ██████▌░░░░ 42%"""
+    parts = " ▏▎▍▌▋▊▉"
+    frac = max(0.0, min(1.0, xp / needed))
+    eighths = int(frac * size * 8)
+    full, rest = divmod(eighths, 8)
+    bar = "█" * full
+    if full < size:
+        bar += (parts[rest] if rest else "") + "░" * (size - full - (1 if rest else 0))
+    return "`" + bar + "` " + str(int(frac * 100)) + "%"
+
+
+async def scam_check(message):
+    """Scam / phishing link filter (Staff and Admins are skipped). Returns True if the message was removed."""
+    if not SCAM_FILTER or message.guild is None or message.author.bot or is_staff(message.author):
+        return False
+    reason = scam_reason(message.content)
+    if not reason:
+        return False
+    bot_deleted.add(message.id)
+    try:
+        await message.delete()
+    except discord.HTTPException:
+        bot_deleted.discard(message.id)
+    try:
+        await message.channel.send(
+            embed=make_embed("🛡️ Link removed", message.author.mention + ", suspicious/scam links aren't allowed here.", RED),
+            delete_after=8,
+        )
+    except discord.HTTPException:
+        pass
+    await log(
+        message.guild,
+        "🛡️ Scam link blocked",
+        message.author.mention + " (" + str(message.author.id) + ") in " + message.channel.mention
+        + "\nReason: " + reason
+        + "\nMessage: ```" + defang(message.content).replace("```", "` ` `") + "```",
+        RED,
+    )
+    return True
+
+
+@bot.event
+async def on_message_edit(before, after):
+    if before.content != after.content:  # stops "post a clean message, then edit a scam link in"
+        if not await scam_check(after):
+            await log_edit(before, after)
+
+
+@bot.event
+async def on_message(message):
+    if message.author.bot:
+        return
+    if message.guild is None:  # DMs: no XP, but ! commands still work
+        await bot.process_commands(message)
+        return
+
+    if await scam_check(message):
+        return
+
+    parent_name = message.channel.parent.name if isinstance(message.channel, discord.Thread) and message.channel.parent else ""
+    in_ticket = ticket_owner(message.channel) is not None or (
+        isinstance(message.channel, discord.Thread) and ticket_owner(message.channel.parent) is not None)
+    in_no_xp = message.channel.name in NO_XP_CHANNELS or parent_name in NO_XP_CHANNELS
+
+    data = levels.get(str(message.guild.id), {}).get(str(message.author.id), {})
+    now = time.time()
+    earns_xp = (
+        len(message.content) >= MIN_XP_LENGTH
+        and not message.content.startswith(bot.command_prefix)
+        and not in_ticket
+        and not in_no_xp
+        and now - data.get("last", 0) >= XP_COOLDOWN
+    )
+    if earns_xp:
+        new_level = add_xp(message.guild, message.author, random.randint(15, 25), chat=True)
+        await announce_level(message.channel, message.author, new_level)
+
+    await bot.process_commands(message)  # keeps ! commands working
+
+
+def rank_card(avatar_png, name, level, xp, needed, position):
+    """934x282 rank card PNG (BytesIO) with round avatar and XP bar."""
+    from PIL import Image, ImageDraw, ImageFont
+    W, H = 934, 282
+    img = Image.new("RGB", (W, H), (35, 39, 42))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((12, 12, W - 12, H - 12), 24, fill=(47, 49, 54))
+    av = Image.open(io.BytesIO(avatar_png)).convert("RGBA").resize((180, 180))
+    mask = Image.new("L", (180, 180), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, 180, 180), fill=255)
+    img.paste(av, (50, 51), mask)
+    font = lambda size: ImageFont.load_default(size=size)
+    d.text((270, 60), name[:20], font=font(44), fill="white")
+    d.text((W - 50, 60), "#" + str(position) + "   LVL " + str(level), font=font(36), fill=(254, 231, 92), anchor="ra")
+    d.text((W - 50, 150), str(xp) + " / " + str(needed) + " XP", font=font(26), fill=(185, 187, 190), anchor="ra")
+    bar = (270, 190, W - 50, 230)
+    d.rounded_rectangle(bar, 20, fill=(72, 75, 78))
+    frac = max(0.0, min(1.0, xp / needed))
+    if frac > 0:
+        d.rounded_rectangle((bar[0], bar[1], max(bar[0] + 40, bar[0] + int((bar[2] - bar[0]) * frac)), bar[3]), 20, fill=(88, 101, 242))
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    out.seek(0)
+    return out
+
+
+@bot.hybrid_command(description="See your level (or someone else's)")
+@commands.guild_only()
+async def rank(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    await ctx.defer()  # the card can take over Discord's 3 second limit
+    data = levels.get(str(ctx.guild.id), {}).get(str(member.id), {"xp": 0, "level": 0})
+    needed = xp_needed(data["level"])
+    ids = [uid for uid, _ in guild_ranking(ctx.guild)]
+    position = ids.index(str(member.id)) + 1 if str(member.id) in ids else "-"
+
+    embed = make_embed("📊 " + member.display_name + "'s rank", color=GOLD)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.add_field(name="Level", value=str(data["level"]))
+    embed.add_field(name="XP", value=str(data["xp"]) + " / " + str(needed))
+    embed.add_field(name="Rank", value="#" + str(position))
+    embed.add_field(name="Progress", value=progress_bar(data["xp"], needed), inline=False)
+    try:
+        avatar = await member.display_avatar.replace(size=128, format="png").read()
+        card = await asyncio.to_thread(rank_card, avatar, member.display_name, data["level"], data["xp"], needed, position)
+        await ctx.send(file=discord.File(card, filename="rank.png"))
+    except Exception:  # card is a bonus: fall back to the plain embed
+        logging.exception("rank card failed")
+        await reply(ctx, embed)
+
+
+@bot.hybrid_command(description="Top 10 most active members")
+@commands.guild_only()
+async def leaderboard(ctx):
+    top = guild_ranking(ctx.guild)[:10]
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    for i, (uid, data) in enumerate(top):
+        badge = medals[i] if i < 3 else "**" + str(i + 1) + ".**"
+        lines.append(badge + " <@" + uid + "> — Level " + str(data["level"]) + " (" + str(data["xp"]) + " XP)")
+    embed = make_embed("🏆 Leaderboard", "\n".join(lines) or "No one has XP yet. Start chatting!", GOLD)
+    first = top and ctx.guild.get_member(int(top[0][0]))
+    if first:
+        embed.set_thumbnail(url=first.display_avatar.url)
+    await reply(ctx, embed)
+
+
+# ---------- GAMES ----------
+# Backup questions, used if the trivia website is down.
+TRIVIA = [
+    ("What is Roblox's in-game currency called?", ["Robux", "Bloxcoins", "Tix", "Gems"], 0),
+    ("What sound did Roblox characters famously make when they died?", ["Boom", "Oof", "Ouch", "Bonk"], 1),
+    ("What do you call a game made of jumping obstacles?", ["Tycoon", "Simulator", "Obby", "RPG"], 2),
+    ("Which block in Minecraft is needed to make a Nether portal?", ["Obsidian", "Bedrock", "Netherrack", "Stone"], 0),
+    ("What is the best-selling video game of all time?", ["GTA V", "Tetris", "Minecraft", "Wii Sports"], 2),
+    ("Who is Mario's brother?", ["Wario", "Luigi", "Toad", "Yoshi"], 1),
+    ("In Among Us, what are the bad guys called?", ["Traitors", "Imposters", "Hunters", "Spies"], 1),
+    ("What colour is Sonic the Hedgehog?", ["Red", "Green", "Blue", "Yellow"], 2),
+    ("In Fortnite, what is the shrinking safe area called?", ["The Circle", "The Storm", "The Zone", "The Wall"], 1),
+    ("Which company makes the PlayStation?", ["Microsoft", "Nintendo", "Sony", "Sega"], 2),
+    ("What is the name of the hero in The Legend of Zelda?", ["Zelda", "Link", "Ganon", "Epona"], 1),
+    ("How many players start a classic Battle Royale in Fortnite?", ["50", "64", "100", "150"], 2),
+    ("What does 'GG' stand for?", ["Get Going", "Good Game", "Great Gamer", "Go Go"], 1),
+    ("In Pokémon, what type is Pikachu?", ["Fire", "Water", "Electric", "Normal"], 2),
+]
+TRIVIA_XP = 10  # per correct answer
+TRIVIA_FILE = "trivia.json"
+TOPICS = {  # name -> Open Trivia DB category (None = any topic)
+    "Anything": None, "General Knowledge": 9, "Video Games": 15, "Science": 17, "Computers": 18,
+    "Maths": 19, "History": 23, "Geography": 22, "Sports": 21, "Movies": 11, "Music": 12,
+    "Anime": 31, "Animals": 27,
+}
+trivia_best = load_json(TRIVIA_FILE)  # {guild_id: {user_id: best_streak}}
+BACKUP_TOPICS = ("Anything", "Video Games")  # the backup list is all gaming questions
+
+http_session = None
+trivia_lock = asyncio.Lock()
+last_trivia_fetch = 0.0
+
+
+async def get_http():
+    global http_session
+    if http_session is None or http_session.closed:
+        http_session = aiohttp.ClientSession()
+    return http_session
+
+
+def valid_score(s):
+    return isinstance(s, int) and not isinstance(s, bool) and s >= 0
+
+
+async def fetch_questions(topic):
+    """Get 10 questions from opentdb.com. Falls back to the backup list."""
+    global last_trivia_fetch
+    url = "https://opentdb.com/api.php?amount=10&type=multiple"
+    if TOPICS.get(topic):
+        url += "&category=" + str(TOPICS[topic])
+    try:
+        async with trivia_lock:
+            # Open Trivia DB limits requests to 1 per 5 seconds per IP
+            wait = 5.1 - (time.monotonic() - last_trivia_fetch)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            session = await get_http()
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                data = await r.json()
+            last_trivia_fetch = time.monotonic()
+        out = []
+        for q in data.get("results", []):
+            answers = [html.unescape(a) for a in q["incorrect_answers"]]
+            correct = random.randint(0, 3)
+            answers.insert(correct, html.unescape(q["correct_answer"]))
+            out.append((html.unescape(q["question"]), answers, correct, q.get("difficulty", "")))
+        if out:
+            return out
+    except Exception as e:
+        print("Trivia API failed:", repr(e))
+    if topic not in BACKUP_TOPICS:
+        return []  # no backup questions for this topic
+    return [(q, a, c, "") for q, a, c in random.sample(TRIVIA, len(TRIVIA))]
+
+
+class TriviaGame(SafeView):
+    def __init__(self, player, topic):
+        super().__init__(timeout=20)
+        self.player = player
+        self.topic = topic
+        self.streak = 0
+        self.queue = []
+        self.message = None
+        self.xp = 0
+        self.wanted = 0
+        self.ended = False  # discord marks the view finished before on_timeout runs
+
+    async def next_question(self):
+        """Returns the question embed, or None if no questions could be loaded."""
+        if not self.queue:
+            self.queue = await fetch_questions(self.topic)
+        if not self.queue:
+            return None
+        self.question, answers, self.correct, diff = self.queue.pop(0)
+        self.qnum = getattr(self, "qnum", 0) + 1  # stops a double-click counting twice
+        self.clear_items()
+        for i, text in enumerate(answers):
+            button = discord.ui.Button(label=text[:80], style=discord.ButtonStyle.blurple)
+            button.callback = self.make_callback(i)
+            self.add_item(button)
+        info = "📚 " + self.topic + ("  ·  " + diff.title() if diff else "") + "  ·  🔥 Streak: **" + str(self.streak) + "**"
+        return make_embed("🧠 Trivia", info + "\n\n**" + self.question + "**\n\n*20 seconds — one wrong answer ends it!*", GOLD)
+
+    def make_callback(self, choice):
+        q = self.qnum
+
+        async def callback(interaction):
+            if interaction.user != self.player:
+                await interaction.response.send_message("Not your game! Use `/trivia`.", ephemeral=True)
+                return
+            if q != self.qnum or self.is_finished():  # old button / double-click
+                await interaction.response.defer()
+                return
+            self.qnum += 1  # lock this question
+            if choice == self.correct:
+                self.streak += 1
+                given, up = game_xp(interaction.guild, self.player, TRIVIA_XP)
+                self.xp += given
+                self.wanted += TRIVIA_XP
+                await interaction.response.defer()
+                await announce_level(interaction.channel, self.player, up)
+                embed = await self.next_question()
+                if self.ended or self.is_finished():  # timed out while fetching; on_timeout shows the end
+                    return
+                if embed is None:  # trivia site down mid-game
+                    for b in self.children:
+                        b.disabled = True
+                    embed = self.end_embed("📭 Out of questions")
+                try:
+                    await interaction.edit_original_response(embed=embed, view=self)
+                except discord.HTTPException:
+                    pass
+                return
+            for i, b in enumerate(self.children):
+                b.disabled = True
+                b.style = discord.ButtonStyle.green if i == self.correct else (discord.ButtonStyle.red if i == choice else discord.ButtonStyle.grey)
+            await interaction.response.edit_message(embed=self.end_embed("❌ Wrong!"), view=self)
+        return callback
+
+    def end_embed(self, title):
+        self.ended = True
+        self.stop()
+        g = trivia_best.get(str(self.player.guild.id))
+        if not isinstance(g, dict):
+            g = trivia_best[str(self.player.guild.id)] = {}
+        old = g.get(str(self.player.id), 0)
+        if not valid_score(old):
+            old = 0
+        text = "Final streak: **" + str(self.streak) + "** (" + xp_text(self.xp, self.wanted) + ")"
+        if self.streak > old:
+            g[str(self.player.id)] = self.streak
+            text += "\n🏅 **New personal best!**"
+            if not save_json(TRIVIA_FILE, trivia_best):
+                text += "\n⚠️ I couldn't save it to the leaderboard file, so it may be lost on restart."
+        else:
+            text += "\nYour best: **" + str(old) + "**"
+        return make_embed(title, text, RED)
+
+    async def on_timeout(self):
+        if self.ended:
+            return
+        for b in self.children:
+            b.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(embed=self.end_embed("⏰ Time's up!"), view=self)
+            except discord.HTTPException:
+                pass
+
+
+@bot.hybrid_command(description="Endless trivia: keep going until you get one wrong")
+@commands.guild_only()
+@discord.app_commands.choices(topic=[discord.app_commands.Choice(name=t, value=t) for t in TOPICS])
+async def trivia(ctx, *, topic: str = "Anything"):
+    if topic not in TOPICS:
+        topic = "Anything"
+    await ctx.defer()
+    questions = await fetch_questions(topic)  # load BEFORE the 20s game timer exists
+    game = TriviaGame(ctx.author, topic)
+    game.queue = questions
+    embed = await game.next_question() if questions else None
+    if game.is_finished():  # safety net: never send an already-expired game
+        await ctx.send(embed=make_embed("❌ Trivia timed out", "Loading questions took too long. Try `/trivia` again.", RED))
+        return
+    if embed is None:
+        await ctx.send(embed=make_embed("❌ Trivia unavailable", "I couldn't load **" + topic + "** questions right now. "
+                                        "Try again soon, or pick **Video Games**.", RED))
+        return
+    game.message = await ctx.send(embed=embed, view=game)
+
+
+@bot.hybrid_command(description="Best trivia streaks in this server")
+@commands.guild_only()
+async def triviatop(ctx):
+    scores = trivia_best.get(str(ctx.guild.id))
+    if not isinstance(scores, dict):
+        scores = {}
+    rows = [(u, s) for u, s in scores.items() if str(u).isascii() and str(u).isdigit() and valid_score(s) and ctx.guild.get_member(int(u))]
+    top = sorted(rows, key=lambda x: x[1], reverse=True)[:10]
+    medals = ["🥇", "🥈", "🥉"]
+    lines = [(medals[i] if i < 3 else "**" + str(i + 1) + ".**") + " <@" + u + "> — 🔥 " + str(s) for i, (u, s) in enumerate(top)]
+    await reply(ctx, make_embed("🧠 Trivia Leaderboard", "\n".join(lines) or "No streaks yet. Try `/trivia`!", GOLD))
+
+
+async def disable_on_timeout(view, title, text):
+    for b in view.children:
+        b.disabled = True
+    if view.message:
+        try:
+            await view.message.edit(embed=make_embed(title, text, BLUE), view=view)
+        except discord.HTTPException:
+            pass
+
+
+class GuessModal(SafeModal, title="Guess the number"):
+    number = discord.ui.TextInput(label="Your guess (1-50)", max_length=2)
+
+    def __init__(self, game):
+        super().__init__(timeout=60)
+        self.game = game
+
+    async def on_submit(self, interaction):
+        if interaction.user.id != self.game.player.id:
+            await interaction.response.send_message("Not your game! Use `/guess`.", ephemeral=True)
+            return
+        await self.game.check(interaction, self.number.value)
+
+
+class GuessView(SafeView):
+    TRIES = 6
+
+    def __init__(self, player):
+        super().__init__(timeout=120)
+        self.player = player
+        self.secret = random.randint(1, 50)
+        self.tries = 0
+        self.history = []
+        self.done = False
+        self.message = None
+
+    @discord.ui.button(label="Guess", emoji="🔢", style=discord.ButtonStyle.blurple)
+    async def guess(self, interaction, button):
+        if interaction.user != self.player:
+            await interaction.response.send_message("Not your game! Use `/guess`.", ephemeral=True)
+            return
+        if self.done:
+            await interaction.response.send_message("This game is over. Use `/guess` to play again.", ephemeral=True)
+            return
+        await interaction.response.send_modal(GuessModal(self))
+
+    async def check(self, interaction, value):
+        if self.done or self.tries >= self.TRIES:
+            await interaction.response.send_message("This game is over. Use `/guess` to play again.", ephemeral=True)
+            return
+        raw = value.strip()
+        if not raw.isascii():
+            await interaction.response.send_message("Type a number from 1 to 50.", ephemeral=True)
+            return
+        try:
+            n = int(raw)
+        except ValueError:
+            await interaction.response.send_message("Type a number from 1 to 50.", ephemeral=True)
+            return
+        if not 1 <= n <= 50:
+            await interaction.response.send_message("Type a number from 1 to 50.", ephemeral=True)
+            return
+        self.tries += 1
+        if n == self.secret:
+            reward = 10 * (self.TRIES - self.tries + 1)
+            self.finish()  # sets done first, so XP can only be given once
+            given, up = game_xp(interaction.guild, self.player, reward)
+            embed = make_embed("🎯 Got it!", "It was **" + str(n) + "** — " + str(self.tries) + " tries. " + xp_text(given, reward), GREEN)
+            await interaction.response.edit_message(embed=embed, view=self)
+            await announce_level(interaction.channel, self.player, up)
+            return
+        elif self.tries >= self.TRIES:
+            self.finish()
+            embed = make_embed("💀 Out of tries", "The number was **" + str(self.secret) + "**.", RED)
+        else:
+            self.history.append(str(n) + (" ⬆️ higher" if n < self.secret else " ⬇️ lower"))
+            embed = make_embed("🔢 Guess the number", "\n".join(self.history) + "\n\nTries left: **" + str(self.TRIES - self.tries) + "**", BLUE)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    def finish(self):
+        self.done = True
+        for b in self.children:
+            b.disabled = True
+        self.stop()
+
+    async def on_timeout(self):
+        self.done = True
+        await disable_on_timeout(self, "🔢 Guess the number", "⏰ Time's up! The number was **" + str(self.secret) + "**.")
+
+
+@bot.hybrid_command(description="Guess a number from 1 to 50 in 6 tries")
+@commands.guild_only()
+async def guess(ctx):
+    embed = make_embed("🔢 Guess the number", "I picked a number from **1 to 50**. You get **6 tries**.\nFewer tries = more XP!", BLUE)
+    view = GuessView(ctx.author)
+    view.message = await ctx.send(embed=embed, view=view)
+
+
+# ---------- KEEP BUTTONS WORKING AFTER RESTART ----------
+# ---------- MESSAGE LOGS ----------
+
+
+def quote(text, limit=1500):
+    """Exact message text for the log, links defanged so they can't be clicked."""
+    text = URL_RE.sub(lambda m: m.group(0).replace(".", "[.]"), text or "").replace("```", "` ` `")
+    if len(text) > limit:
+        text = text[:limit] + "… (cut, too long)"
+    return "```" + (text or "(no text)") + "```"
+
+
+def embed_text(e):
+    """Embeds (all bot log messages) as plain text for the .txt dump."""
+    parts = [e.title, e.description] + [f.name + ": " + f.value for f in e.fields] + [e.footer.text if e.footer else None]
+    return "\n    [embed] " + "\n    ".join(p for p in parts if p)
+
+
+@bot.event
+async def on_raw_message_delete(payload):
+    if payload.message_id in bot_deleted:
+        bot_deleted.discard(payload.message_id)
+        return
+    guild = payload.guild_id and bot.get_guild(payload.guild_id)
+    if not guild:
+        return
+    log_channel = find_channel(guild, LOG_CHANNEL_ID, LOG_CHANNEL)
+    if log_channel and payload.channel_id == log_channel.id:
+        return
+    where = "<#" + str(payload.channel_id) + ">"
+    msg = payload.cached_message
+    if msg is None or msg.author.bot:  # no text for messages sent before the last restart, so nothing useful to log
+        return
+    text = "By " + msg.author.mention + " (" + str(msg.author.id) + ") in " + where + "\n" + quote(msg.content)
+    if msg.attachments:
+        text += "\nAttachments: " + ", ".join(a.filename for a in msg.attachments)[:500]
+    await log(guild, "🗑️ Message deleted", text, RED, thumb=msg.author.display_avatar.url)
+
+
+@bot.event
+async def on_raw_bulk_message_delete(payload):
+    """/clear and other bulk deletes: every remembered message goes to the log as a .txt file."""
+    guild = payload.guild_id and bot.get_guild(payload.guild_id)
+    if not guild:
+        return
+    msgs = sorted(payload.cached_messages, key=lambda m: m.created_at)
+    lines = [m.created_at.strftime("%Y-%m-%d %H:%M UTC") + " | " + str(m.author) + " (" + str(m.author.id) + "): " + m.content
+             + "".join(embed_text(e) for e in m.embeds)
+             + (" [files: " + ", ".join(a.filename for a in m.attachments) + "]" if m.attachments else "") for m in msgs]
+    # re-upload deleted files (e.g. old backups/logs) from Discord's cache; up to 9 so the .txt still fits in one message
+    txt = "\n".join(lines).encode()
+    saved, skipped, budget = [], 0, 9_500_000 - len(txt)  # stay under Discord's 10 MB upload limit per message
+    for a in [a for m in msgs for a in m.attachments]:
+        if len(saved) == 9 or a.size > budget:
+            skipped += 1
+            continue
+        try:
+            saved.append(await a.to_file(use_cached=True))
+            budget -= a.size
+        except Exception:  # expired cache link or network error: just skip that file
+            skipped += 1
+    missing = len(payload.message_ids) - len(msgs)
+    text = str(len(payload.message_ids)) + " messages deleted in <#" + str(payload.channel_id) + ">"
+    if missing:
+        text += "\n" + str(missing) + " were sent before my last restart, so I don't have their text."
+    if skipped:
+        text += "\n" + str(skipped) + " file(s) too big or already gone, not re-uploaded."
+    files = [discord.File(io.BytesIO(txt), filename="deleted-messages.txt")] if lines else []
+    if not await log(guild, "🗑️ Messages bulk-deleted", text, RED, files=(files + saved) or None) and saved:
+        await log(guild, "🗑️ Messages bulk-deleted", text + "\nCouldn't re-upload the deleted files.", RED,
+                  file=discord.File(io.BytesIO(txt), filename="deleted-messages.txt") if lines else None)  # first File is closed after send
+
+
+async def log_edit(before, after):
+    if after.guild is None or after.author.bot:
+        return
+    await log(after.guild, "✏️ Message edited",
+              "By " + after.author.mention + " in " + after.channel.mention + " · [jump](" + after.jump_url + ")"
+              + "\n**Before**" + quote(before.content, 1000) + "\n**After**" + quote(after.content, 1000), BLUE)
+
+
+# ---------- MEMBER LEAVE / COUNT ----------
+MEMBER_COUNT_PREFIX = "📈・Members: "  # a voice channel whose name starts with this gets the live count
+
+
+@bot.event
+async def on_member_remove(member):
+    roles = " ".join(r.mention for r in member.roles if not r.is_default()) or "none"
+    joined = "<t:" + str(int(member.joined_at.timestamp())) + ":R>" if member.joined_at else "unknown"
+    await log(member.guild, "📤 Member left (or was kicked/banned)",
+              member.mention + " (" + str(member) + ", " + str(member.id) + ")\nJoined: " + joined
+              + "\nRoles: " + roles[:1000] + "\nMembers now: " + str(member.guild.member_count), GOLD, thumb=member.display_avatar.url)
+
+
+@tasks.loop(minutes=10)  # Discord only allows 2 channel renames per 10 minutes
+async def update_member_count():
+    try:
+        for guild in bot.guilds:
+            channel = next((c for c in guild.voice_channels if c.name.startswith(MEMBER_COUNT_PREFIX)), None)
+            name = MEMBER_COUNT_PREFIX + str(guild.member_count)
+            if channel and channel.name != name:
+                try:
+                    await channel.edit(name=name, reason="Member count")
+                except discord.HTTPException as e:
+                    print("WARNING: couldn't rename the member count channel -", repr(e))
+    except Exception:  # an error would stop tasks.loop for good
+        logging.exception("update_member_count failed")
+
+
+# ---------- DAILY BACKUP ----------
+BACKUP_FILES = (XP_FILE, WARN_FILE, LOCK_FILE, TRIVIA_FILE, "giveaways.json")
+
+
+@tasks.loop(time=datetime.time(hour=0, tzinfo=datetime.timezone.utc))
+async def daily_backup():
+    try:
+        save_levels()  # chat XP is batched; write the latest first
+        # shortcut: files hold every server's data, so backups only run while the bot is in one server
+        if len(bot.guilds) != 1:
+            print("WARNING: daily backup skipped, bot is in", len(bot.guilds), "servers")
+            return
+        files = []
+        for p in BACKUP_FILES:
+            try:
+                with open(p, "rb") as f:
+                    files.append(discord.File(io.BytesIO(f.read()), filename=p))
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                print("WARNING: couldn't read", p, "for backup -", repr(e))
+        if files and not await log(bot.guilds[0], "💾 Daily backup", "Data files as of <t:" + str(int(time.time())) + ":f>. Keep these if the host ever loses them.", files=files):
+            print("WARNING: daily backup couldn't be posted")
+    except Exception:  # an error would stop tasks.loop for good
+        logging.exception("daily_backup failed")
+
+
+@update_member_count.before_loop
+@daily_backup.before_loop
+async def wait_ready():
+    await bot.wait_until_ready()
+
+
+# ---------- SUGGESTIONS ----------
+SUGGEST_CHANNEL = "💡・suggestions"
+
+
+@bot.hybrid_command(description="Suggest an idea for the game or server")
+@commands.guild_only()
+@commands.cooldown(1, 300, commands.BucketType.user)
+async def suggest(ctx, *, idea: str):
+    channel = discord.utils.get(ctx.guild.text_channels, name=SUGGEST_CHANNEL)
+    if channel is None:
+        ctx.command.reset_cooldown(ctx)
+        await reply(ctx, make_embed("❌ No suggestions channel", "Ask an admin to make a #" + SUGGEST_CHANNEL + " channel.", RED), private=True)
+        return
+    embed = make_embed("💡 Suggestion", idea[:1500], BLUE)
+    embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+    try:
+        msg = await channel.send(embed=embed)
+        await msg.add_reaction("👍")
+        await msg.add_reaction("👎")
+    except discord.HTTPException:
+        ctx.command.reset_cooldown(ctx)
+        await reply(ctx, make_embed("❌ Couldn't post", "I can't post or react in " + channel.mention + ". Tell an admin.", RED), private=True)
+        return
+    await reply(ctx, make_embed("✅ Suggestion posted", "Thanks! People can vote on it in " + channel.mention + ".", GREEN), private=True)
+
+
+# ---------- BUG REPORTS ----------
+BUG_CHANNEL = "🐛・bug-reports"
+BUG_COOLDOWN = 300  # seconds between reports per user
+bug_last = {}  # user id -> time of last report
+
+
+class BugModal(SafeModal, title="🐛 Report a bug"):
+    what = discord.ui.TextInput(label="What happened?", style=discord.TextStyle.paragraph, min_length=10, max_length=1000, placeholder="e.g. My hero fell through the map")
+    steps = discord.ui.TextInput(label="How do we make it happen again?", style=discord.TextStyle.paragraph, required=False, max_length=800, placeholder="1. Join  2. Pick Speedster  3. Dash into the wall")
+    proof = discord.ui.TextInput(label="Screenshot/video link (optional)", required=False, max_length=300)
+    upload = discord.ui.Label(text="Or upload screenshots/videos (optional)", component=discord.ui.FileUpload(required=False, max_values=3))
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True)  # posting can be slow; Discord wants an answer in 3s
+        if time.time() - bug_last.get(interaction.user.id, 0) < BUG_COOLDOWN:  # re-check: several forms may be open at once
+            await tell(interaction, "You just reported a bug. Wait a few minutes before the next one.")
+            return
+        if not self.what.value.strip():
+            await tell(interaction, "Describe what happened.")
+            return
+        channel = discord.utils.get(interaction.guild.text_channels, name=BUG_CHANNEL)
+        if channel is None:
+            await tell(interaction, "There's no #" + BUG_CHANNEL + " channel. Tell an admin.")
+            return
+        bug_last[interaction.user.id] = time.time()  # stamp now so two forms submitted together can't both post
+        embed = make_embed("🐛 Bug report", self.what.value.strip(), RED)
+        embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
+        if self.steps.value.strip():
+            embed.add_field(name="Steps", value=self.steps.value.strip()[:1024], inline=False)
+        if self.proof.value.strip():
+            embed.add_field(name="Proof", value=self.proof.value.strip()[:1024], inline=False)
+        # shortcut: bots may not get the boosted upload limit, so stay under the base 10MB
+        files, skipped, room = [], [], min(interaction.guild.filesize_limit, 10_000_000) - 100_000
+        for att in self.upload.component.values:
+            if att.size > room:
+                skipped.append(att.filename)
+                continue
+            try:
+                files.append(await att.to_file())
+                room -= att.size
+            except Exception:  # network errors too: skip the file, keep the report
+                skipped.append(att.filename)
+        if skipped:
+            embed.add_field(name="Skipped files (too big or failed)", value=", ".join(skipped)[:1024], inline=False)
+        try:
+            try:
+                await channel.send(embed=embed, files=files)
+            except discord.HTTPException as e:
+                if not files or isinstance(e, discord.Forbidden):
+                    raise
+                embed.add_field(name="Files", value="Upload failed, so they were left out.", inline=False)
+                await channel.send(embed=embed)
+        except discord.HTTPException as e:
+            bug_last.pop(interaction.user.id, None)
+            why = "I'm not allowed to post in " if isinstance(e, discord.Forbidden) else "Discord wouldn't let me post in "
+            await tell(interaction, why + channel.mention + ". Tell an admin.")
+            return
+        await interaction.followup.send(embed=make_embed("✅ Bug reported", "Thanks! The devs can see it in " + channel.mention + ".", GREEN), ephemeral=True)
+
+
+@bot.hybrid_command(description="Report a bug in the game")
+@commands.guild_only()
+async def bugreport(ctx):
+    if ctx.interaction is None:
+        await reply(ctx, make_embed("ℹ️ Use the slash command", "Type **/bugreport** to open the form.", GOLD))
+        return
+    wait = int(bug_last.get(ctx.author.id, 0) + BUG_COOLDOWN - time.time())
+    if wait > 0:
+        await reply(ctx, make_embed("⏳ Slow down", "You can report another bug in " + str(wait // 60 + 1) + " min.", GOLD), private=True)
+        return
+    await ctx.interaction.response.send_modal(BugModal())
+
+
+# ---------- USER INFO ----------
+@bot.hybrid_command(description="See info about a member (staff)")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def userinfo(ctx, member: discord.Member = None):
+    member = member or ctx.author
+    data = levels.get(str(ctx.guild.id), {}).get(str(member.id), {"xp": 0, "level": 0})
+    warn_count = len([w for w in user_warn_list(ctx.guild.id, member.id) if isinstance(w, dict)])
+    roles = " ".join(r.mention for r in reversed(member.roles) if not r.is_default()) or "none"
+    embed = make_embed("👤 " + member.display_name, member.mention + " (" + str(member.id) + ")", BLUE)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.add_field(name="Account made", value="<t:" + str(int(member.created_at.timestamp())) + ":R>")
+    embed.add_field(name="Joined", value="<t:" + str(int(member.joined_at.timestamp())) + ":R>" if member.joined_at else "unknown")
+    embed.add_field(name="Level", value=str(data["level"]))
+    embed.add_field(name="Warnings", value=str(warn_count))
+    if member.is_timed_out():
+        embed.add_field(name="Timed out until", value="<t:" + str(int(member.timed_out_until.timestamp())) + ":f>")
+    embed.add_field(name="Roles", value=roles[:1000], inline=False)
+    await reply(ctx, embed, private=True)
+
+
+# ---------- GIVEAWAYS ----------
+GIVEAWAY_FILE = "giveaways.json"
+GIVEAWAY_KEYS = {"guild": int, "channel": int, "prize": str, "winners": int, "end": int, "entrants": list}
+giveaways = {mid: g for mid, g in load_json(GIVEAWAY_FILE).items()  # drop broken entries so they can't crash the end timer
+             if isinstance(g, dict) and all(isinstance(g.get(k), t) for k, t in GIVEAWAY_KEYS.items())}
+giveaway_tasks = {}  # message_id -> task that ends it (kept so it isn't garbage-collected)
+giveaway_stop = {}  # message_id -> Event; /endgiveaway sets it to wake the timer early (no task cancelling)
+giveaway_edits = {}  # message_id -> pending Entries-count edit, so many clicks = one edit every 30s
+
+
+async def flush_giveaway_count(message):
+    try:
+        await asyncio.sleep(30)  # Entries count refreshes at most every 30s
+        g = giveaways.get(str(message.id))
+        ev = giveaway_stop.get(str(message.id))
+        if g is not None and not (ev and ev.is_set()):
+            await message.edit(embed=giveaway_embed(g))
+    except discord.HTTPException:
+        pass
+    finally:
+        giveaway_edits.pop(str(message.id), None)
+
+
+
+class GiveawayView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Enter", emoji="🎉", style=discord.ButtonStyle.green, custom_id="giveaway:enter")
+    async def enter(self, interaction, button):
+        g = giveaways.get(str(interaction.message.id))
+        if g is None or time.time() >= g["end"]:
+            await tell(interaction, "This giveaway has ended.")
+            return
+        uid = interaction.user.id
+        if uid in g["entrants"]:
+            view = LeaveGiveawayView(interaction.message)
+            await interaction.response.send_message(embed=make_embed("🎉 Leave the giveaway?", "You're already entered. Leave it?", GOLD), view=view, ephemeral=True)
+            view.interaction = interaction
+            return
+        g["entrants"].append(uid)
+        if not save_json(GIVEAWAY_FILE, giveaways):
+            g["entrants"].remove(uid)
+            await tell(interaction, SAVE_FAILED)
+            return
+        await interaction.response.send_message(embed=make_embed("🎉 Giveaway", "You're in! Good luck. (Click again to leave.)", GREEN), ephemeral=True)
+        schedule_count_edit(interaction.message)
+
+
+def schedule_count_edit(message):
+    mid = str(message.id)
+    if mid not in giveaway_edits:
+        giveaway_edits[mid] = asyncio.create_task(flush_giveaway_count(message))
+
+
+class LeaveGiveawayView(SafeView):
+    def __init__(self, giveaway_message):
+        super().__init__(timeout=30)
+        self.giveaway_message = giveaway_message
+        self.interaction = None
+
+    async def on_timeout(self):
+        if self.interaction:
+            try:
+                await self.interaction.edit_original_response(embed=make_embed("⏰ Timed out", "You're still in the giveaway.", GOLD), view=None)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Yes, leave", style=discord.ButtonStyle.red)
+    async def leave(self, interaction, button):
+        self.stop()
+        g = giveaways.get(str(self.giveaway_message.id))
+        uid = interaction.user.id
+        if g is None or time.time() >= g["end"]:
+            await interaction.response.edit_message(embed=make_embed("🎉 Giveaway", "This giveaway has ended.", GOLD), view=None)
+            return
+        if uid not in g["entrants"]:
+            await interaction.response.edit_message(embed=make_embed("🎉 Giveaway", "You already left.", GOLD), view=None)
+            return
+        g["entrants"].remove(uid)
+        if not save_json(GIVEAWAY_FILE, giveaways):
+            g["entrants"].append(uid)
+            await interaction.response.edit_message(embed=make_embed("❌ Error", SAVE_FAILED, RED), view=None)
+            return
+        await interaction.response.edit_message(embed=make_embed("🎉 Giveaway", "You left the giveaway.", GREEN), view=None)
+        schedule_count_edit(self.giveaway_message)
+
+    @discord.ui.button(label="Stay", style=discord.ButtonStyle.grey)
+    async def stay(self, interaction, button):
+        self.stop()
+        await interaction.response.edit_message(embed=make_embed("🎉 Giveaway", "You're still in. Good luck!", GREEN), view=None)
+
+
+def giveaway_embed(g, ended=False, result=""):
+    embed = make_embed("🎉 GIVEAWAY ENDED" if ended else "🎉 GIVEAWAY", "**" + g["prize"] + "**"
+                       + ("\n" + result if ended else "\nClick **Enter** to join!"), GOLD)
+    embed.add_field(name="Winners", value=str(g["winners"]))
+    embed.add_field(name="Entries", value=str(len(g["entrants"])))
+    embed.add_field(name="Ended" if ended else "Ends", value="<t:" + str(g["end"]) + ":R>")
+    if g.get("host"):
+        embed.add_field(name="Hosted by", value="<@" + str(g["host"]) + ">")
+    return embed
+
+
+async def end_giveaway(mid):
+    try:
+        await bot.wait_until_ready()
+        g = giveaways.get(mid)
+        if g is None:
+            return
+        try:
+            await asyncio.wait_for(giveaway_stop.setdefault(mid, asyncio.Event()).wait(), max(0, g["end"] - time.time()))
+        except TimeoutError:
+            pass
+        # remove first: a crash after this means no announcement, never a second draw
+        giveaways.pop(mid, None)
+        save_json(GIVEAWAY_FILE, giveaways)
+        pending = giveaway_edits.pop(mid, None)
+        if pending:
+            pending.cancel()  # a late Entries edit must not overwrite the ENDED embed
+            try:
+                await pending  # let an in-flight edit finish before the final edit
+            except (asyncio.CancelledError, Exception):
+                pass
+        guild = bot.get_guild(g["guild"])
+        channel = guild and guild.get_channel_or_thread(g["channel"])
+        if not channel:
+            return
+        people = [m for m in (guild.get_member(uid) for uid in g["entrants"]) if m]  # only people still in the server
+        winners = random.SystemRandom().sample(people, min(g["winners"], len(people)))
+        result = ("Winner(s): " + ", ".join(m.mention for m in winners)) if winners else "Nobody entered, so there's no winner."
+        try:
+            msg = await channel.fetch_message(int(mid))
+            await msg.edit(embed=giveaway_embed(g, True, result), view=None)
+        except discord.HTTPException:
+            pass  # message deleted; still announce
+        try:
+            if winners:
+                await channel.send("🎉 Congrats " + ", ".join(m.mention for m in winners) + "! You won **" + g["prize"] + "**",
+                                   allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            else:
+                await channel.send(embed=make_embed("🎉 Giveaway ended", result, GOLD))
+        except discord.HTTPException:
+            print("WARNING: couldn't announce giveaway winner in", channel)
+    except Exception:
+        logging.exception("Giveaway " + mid + " failed to end")
+    finally:
+        giveaway_tasks.pop(mid, None)
+        giveaway_stop.pop(mid, None)
+
+
+@bot.hybrid_command(description="Start a giveaway (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def giveaway(ctx, minutes: int, winners: int, *, prize: str):
+    if not 1 <= minutes <= 40320 or not 1 <= winners <= 20:
+        await reply(ctx, make_embed("❌ Invalid", "Minutes must be 1-40320 (28 days) and winners 1-20.", RED), private=True)
+        return
+    prize = discord.utils.escape_markdown(prize[:200])
+    end = int(time.time()) + minutes * 60
+    g = {"guild": ctx.guild.id, "channel": ctx.channel.id, "prize": prize, "winners": winners, "end": end, "host": ctx.author.id, "entrants": []}
+    try:
+        msg = await ctx.channel.send(embed=giveaway_embed(g), view=GiveawayView())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post in this channel.", RED), private=True)
+        return
+    mid = str(msg.id)
+    giveaways[mid] = g
+    if not save_json(GIVEAWAY_FILE, giveaways):
+        giveaways.pop(mid)
+        bot_deleted.add(msg.id)
+        try:
+            await msg.delete()
+        except discord.HTTPException:
+            pass
+        await reply(ctx, make_embed("❌ Giveaway not saved", SAVE_FAILED, RED), private=True)
+        return
+    giveaway_tasks[mid] = asyncio.create_task(end_giveaway(mid))
+    if ctx.interaction:
+        await ctx.send("Giveaway started.", ephemeral=True)
+    await log(ctx.guild, "🎉 Giveaway started", prize + " · " + str(winners) + " winner(s) · ends <t:" + str(end) + ":R>\nBy: " + ctx.author.mention)
+
+
+@bot.hybrid_command(description="End a giveaway now and pick winners (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def endgiveaway(ctx, message_id: str = None):
+    """No id = the newest running giveaway in this channel."""
+    mine = [mid for mid, g in giveaways.items() if g["guild"] == ctx.guild.id]
+    if message_id is None:
+        mine = [mid for mid in mine if giveaways[mid]["channel"] == ctx.channel.id]
+        mid = max(mine, key=int) if mine else None
+    else:
+        mid = message_id.strip() if message_id.strip() in mine else None
+    if mid is None:
+        await reply(ctx, make_embed("❌ Not found", "No running giveaway found. Use it in the giveaway's channel, or give the message ID.", RED), private=True)
+        return
+    ev = giveaway_stop.setdefault(mid, asyncio.Event())
+    if ev.is_set():
+        await reply(ctx, make_embed("ℹ️ Already ending", "That giveaway is already being ended.", GOLD), private=True)
+        return
+    giveaways[mid]["end"] = int(time.time())  # so the ended embed shows the real end time
+    prize = giveaways[mid]["prize"]
+    ev.set()  # wakes the timer task, which draws winners as normal
+    await reply(ctx, make_embed("🎉 Ending giveaway", "Picking winners now.", GREEN), private=True)
+    await log(ctx.guild, "🎉 Giveaway ended early", prize + "\nBy: " + ctx.author.mention)
+
+
+async def setup_hook():
+    bot.add_view(VerifyView())
+    bot.add_view(TicketView())
+    bot.add_view(CloseView())
+    bot.add_view(PingRolesView())
+    bot.add_view(GiveawayView())
+    for mid in list(giveaways):  # giveaways that were running before a restart
+        giveaway_tasks[mid] = asyncio.create_task(end_giveaway(mid))
+    update_member_count.start()
+    daily_backup.start()
+    if not slash_commands:
+        slash_commands.extend(bot.tree.get_commands())
+        # remove old global copies so commands don't show twice
+        bot.tree.clear_commands(guild=None)
+        try:
+            await bot.tree.sync()
+        except discord.HTTPException as e:
+            print("WARNING: couldn't clear global slash commands:", repr(e))
+
+
+
+
+# ---------- ERRORS ----------
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return  # ignore typos like !helo
+    if isinstance(error, commands.MissingPermissions):
+        text = "You don't have permission for that."
+    elif isinstance(error, commands.MissingRequiredArgument):
+        text = "You missed something. Type `/help` to see how to use commands."
+    elif isinstance(error, (commands.MemberNotFound, commands.BadArgument)):
+        text = "I couldn't understand that. Check the user or number you typed."
+    elif isinstance(error, commands.BotMissingPermissions):
+        text = "I'm missing permissions for that. Tell an admin."
+    elif isinstance(error, commands.NoPrivateMessage):
+        text = "That command only works in the server, not in DMs."
+    elif isinstance(error, commands.CommandOnCooldown):
+        text = "Slow down! Try again in " + str(int(error.retry_after) + 1) + " seconds."
+    else:
+        print("Command error in", ctx.command, ":", repr(error))
+        text = "Something went wrong. Try again in a moment."
+    try:
+        await reply(ctx, make_embed("❌ Error", text, RED), private=True)
+    except discord.HTTPException:
+        pass
+
+
+@bot.tree.error
+async def on_app_command_error(interaction, error):
+    from discord import app_commands
+    if isinstance(error, app_commands.MissingPermissions):
+        text = "You don't have permission for that."
+    elif isinstance(error, app_commands.BotMissingPermissions):
+        text = "I'm missing permissions for that. Tell an admin."
+    elif isinstance(error, app_commands.NoPrivateMessage):
+        text = "That command only works in the server, not in DMs."
+    else:
+        print("Slash command error:", repr(error))
+        text = "Something went wrong. Try again in a moment."
+    embed = make_embed("❌ Error", text, RED)
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+@bot.event
+async def on_error(event, *args, **kwargs):
+    logging.exception("Error in event " + event)  # print it, keep running
+
+
+# ---------- START ----------
+if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit("ERROR: TOKEN is not set. Put TOKEN=... in .env (local) or in the host's environment variables.")
+    bot.run(TOKEN)  # bot.run also sets up logging so errors show in the console
