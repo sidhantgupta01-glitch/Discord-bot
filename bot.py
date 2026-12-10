@@ -908,49 +908,129 @@ async def verifypanel(ctx):
 PING_ROLES = {"pingrole:ann": "Announcements 📢", "pingrole:upd": "Updates 🛠️", "pingrole:evt": "Events 🎉"}
 
 
+class LeaveRoleView(SafeView):
+    def __init__(self, role):
+        super().__init__(timeout=30)
+        self.role = role
+        self.interaction = None
+
+    async def on_timeout(self):
+        if self.interaction:
+            try:
+                await self.interaction.edit_original_response(
+                    embed=make_embed(
+                        "⏰ Timed out",
+                        "You still have the **" + self.role.name + "** role.",
+                        GOLD
+                    ),
+                    view=None
+                )
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Yes, leave", emoji="👋", style=discord.ButtonStyle.red)
+    async def leave(self, interaction, button):
+        self.stop()
+
+        if self.role not in interaction.user.roles:
+            await interaction.response.edit_message(
+                embed=make_embed("ℹ️ Already removed", "You no longer have this role.", GOLD),
+                view=None
+            )
+            return
+
+        try:
+            await interaction.user.remove_roles(
+                self.role,
+                reason="Ping role opt-out"
+            )
+        except discord.Forbidden:
+            await interaction.response.edit_message(
+                embed=make_embed("❌ Error", "I can't remove this role. Tell an admin.", RED),
+                view=None
+            )
+            return
+        except discord.HTTPException:
+            await interaction.response.edit_message(
+                embed=make_embed("❌ Error", "Discord couldn't remove the role. Try again.", RED),
+                view=None
+            )
+            return
+
+        await interaction.response.edit_message(
+            embed=make_embed(
+                "🔔 Ping roles",
+                "You've left **" + self.role.name + "**.",
+                GREEN
+            ),
+            view=None
+        )
+
+    @discord.ui.button(label="Stay", emoji="✅", style=discord.ButtonStyle.grey)
+    async def stay(self, interaction, button):
+        self.stop()
+        await interaction.response.edit_message(
+            embed=make_embed(
+                "🔔 Ping roles",
+                "You're keeping **" + self.role.name + "**. Good choice!",
+                GREEN
+            ),
+            view=None
+        )
+
+
+
 class PingRolesView(SafeView):
     def __init__(self):
         super().__init__(timeout=None)
         for cid, name in PING_ROLES.items():
-            button = discord.ui.Button(label=name, style=discord.ButtonStyle.blurple, custom_id=cid)
+            button = discord.ui.Button(
+                label=name,
+                style=discord.ButtonStyle.blurple,
+                custom_id=cid
+            )
             button.callback = self.toggle
             self.add_item(button)
 
     async def toggle(self, interaction):
         name = PING_ROLES[interaction.data["custom_id"]]
         role = discord.utils.get(interaction.guild.roles, name=name)
+
         if role is None:
             await tell(interaction, "The " + name + " role doesn't exist. Tell an admin.")
             return
+
         has = role in interaction.user.roles
+
+        if has:
+            view = LeaveRoleView(role)
+            await interaction.response.send_message(
+                embed=make_embed(
+                    "⚠️ Leave this role?",
+                    "Are you sure you want to remove **" + name + "**?\n\n"
+                    "You will no longer receive notifications for this role.",
+                    GOLD
+                ),
+                view=view,
+                ephemeral=True
+            )
+            view.interaction = interaction
+            return
+
         try:
-            if has:
-                await interaction.user.remove_roles(role, reason="Ping role button")
-            else:
-                await interaction.user.add_roles(role, reason="Ping role button")
+            await interaction.user.add_roles(role, reason="Ping role button")
         except discord.Forbidden:
             await tell(interaction, "My role is below " + name + ". Tell an admin to move my role higher.")
             return
-        await interaction.response.send_message(embed=make_embed("🔔 Ping roles", ("Removed " if has else "Added ") + name, GREEN), ephemeral=True)
+        except discord.HTTPException:
+            await tell(interaction, "Discord couldn't give you this role. Try again.")
+            return
 
-
-@bot.hybrid_command(description="Post the ping-role buttons (admin)")
-@commands.guild_only()
-@commands.has_permissions(administrator=True)
-@discord.app_commands.default_permissions(administrator=True)
-async def rolespanel(ctx):
-    if ctx.interaction:
-        await ctx.defer(ephemeral=True)
-    embed = make_embed("🔔 Ping roles", "Click a button to get or remove pings.\n\n📢 **Announcements** — big news\n🛠️ **Updates** — game updates\n🎉 **Events** — events and giveaways", GOLD)
-    await remove_old_panel(ctx.channel, embed.title)
-    try:
-        await ctx.channel.send(embed=embed, view=PingRolesView())
-    except discord.HTTPException:
-        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
-        return
-    if ctx.interaction:
-        await ctx.send("Panel posted.", ephemeral=True)
-
+        await interaction.response.send_message(
+            embed=make_embed("🔔 Ping roles", "Added " + name + "!", GREEN),
+            ephemeral=True
+        )
+    
 
 # ---------- TICKETS ----------
 opening_tickets = set()  # (guild_id, user_id) whose ticket is being made right now (stops double clicks)
