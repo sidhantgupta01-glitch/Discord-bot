@@ -2456,8 +2456,8 @@ class LeaveGiveawayView(SafeView):
             except discord.HTTPException:
                 pass
 
-    @discord.ui.button(label="Yes, leave", style=discord.ButtonStyle.red)
-    async def leave(self, interaction, button):
+@discord.ui.button(label="Yes, remove", emoji="🗑️", style=discord.ButtonStyle.red)
+async def leave(self, interaction, button):
         self.stop()
         g = giveaways.get(str(self.giveaway_message.id))
         uid = interaction.user.id
