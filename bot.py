@@ -60,7 +60,10 @@ intents.message_content = True
 class HeroBot(commands.Bot):
     async def setup_hook(self):
         try:  # hosts stop bots with SIGTERM; shut down cleanly so batched XP gets saved
-            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, lambda: setattr(self, "_close_task", asyncio.create_task(self.close())))
+            asyncio.get_running_loop().add_signal_handler(
+                signal.SIGTERM,
+                lambda: setattr(self, "_close_task", asyncio.create_task(self.close())),
+            )
         except (NotImplementedError, RuntimeError):
             pass  # Windows
         await setup_hook()
@@ -81,7 +84,7 @@ data_problems = []  # file problems found at startup; posted to the log channel 
 
 
 def _read_dict(path):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError("file doesn't contain a JSON object")
@@ -120,8 +123,8 @@ def save_json(path, data):
     tmp = None
     try:
         fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=folder)
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
         if os.path.exists(path):
@@ -979,7 +982,6 @@ class LeaveRoleView(SafeView):
         )
 
 
-
 class PingRolesView(SafeView):
     def __init__(self):
         super().__init__(timeout=None)
@@ -1030,6 +1032,28 @@ class PingRolesView(SafeView):
             embed=make_embed("🔔 Ping roles", "Added " + name + "!", GREEN),
             ephemeral=True
         )
+
+
+@bot.hybrid_command(description="Post the ping-role buttons (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def rolespanel(ctx):
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
+    embed = make_embed(
+        "🔔 Notification Roles",
+        "Click a button below to toggle notification pings for announcements, game updates, or events.",
+        BLUE,
+    )
+    await remove_old_panel(ctx.channel, embed.title)
+    try:
+        await ctx.channel.send(embed=embed, view=PingRolesView())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
+        return
+    if ctx.interaction:
+        await ctx.send("Panel posted.", ephemeral=True)
 
 
 # ---------- TICKETS ----------
@@ -1536,7 +1560,6 @@ async def rules(ctx):
         await ctx.send("Rules posted.", ephemeral=True)
 
 
-
 # ---------- LEVELS / XP ----------
 XP_FILE = "levels.json"
 XP_COOLDOWN = 60  # seconds between XP gains per user (stops spam farming)
@@ -1767,7 +1790,13 @@ def rank_card(avatar_png, name, level, xp, needed, position):
     mask = Image.new("L", (180, 180), 0)
     ImageDraw.Draw(mask).ellipse((0, 0, 180, 180), fill=255)
     img.paste(av, (50, 51), mask)
-    font = lambda size: ImageFont.load_default(size=size)
+
+    def font(size):
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:  # Pillow < 10.1.0 fallback
+            return ImageFont.load_default()
+
     d.text((270, 60), name[:20], font=font(44), fill="white")
     d.text((W - 50, 60), "#" + str(position) + "   LVL " + str(level), font=font(36), fill=(254, 231, 92), anchor="ra")
     d.text((W - 50, 150), str(xp) + " / " + str(needed) + " XP", font=font(26), fill=(185, 187, 190), anchor="ra")
@@ -1870,7 +1899,7 @@ def valid_score(s):
 async def fetch_questions(topic):
     """Get 10 questions from opentdb.com. Falls back to the backup list."""
     global last_trivia_fetch
-    url = "https://opentdb.com/api.php?amount=10&type=multiple"
+    url = "[https://opentdb.com/api.php?amount=10&type=multiple](https://opentdb.com/api.php?amount=10&type=multiple)"
     if TOPICS.get(topic):
         url += "&category=" + str(TOPICS[topic])
     try:
@@ -2125,10 +2154,7 @@ async def guess(ctx):
     view.message = await ctx.send(embed=embed, view=view)
 
 
-# ---------- KEEP BUTTONS WORKING AFTER RESTART ----------
 # ---------- MESSAGE LOGS ----------
-
-
 def quote(text, limit=1500):
     """Exact message text for the log, links defanged so they can't be clicked."""
     text = URL_RE.sub(lambda m: m.group(0).replace(".", "[.]"), text or "").replace("```", "` ` `")
@@ -2175,7 +2201,7 @@ async def on_raw_bulk_message_delete(payload):
              + "".join(embed_text(e) for e in m.embeds)
              + (" [files: " + ", ".join(a.filename for a in m.attachments) + "]" if m.attachments else "") for m in msgs]
     # re-upload deleted files (e.g. old backups/logs) from Discord's cache; up to 9 so the .txt still fits in one message
-    txt = "\n".join(lines).encode()
+    txt = "\n".join(lines).encode("utf-8")
     saved, skipped, budget = [], 0, 9_500_000 - len(txt)  # stay under Discord's 10 MB upload limit per message
     for a in [a for m in msgs for a in m.attachments]:
         if len(saved) == 9 or a.size > budget:
@@ -2297,13 +2323,15 @@ async def suggest(ctx, *, idea: str):
 BUG_CHANNEL = "🐛・bug-reports"
 BUG_COOLDOWN = 300  # seconds between reports per user
 bug_last = {}  # user id -> time of last report
+HAS_MODAL_UPLOAD = hasattr(discord.ui, "Label") and hasattr(discord.ui, "FileUpload")
 
 
 class BugModal(SafeModal, title="🐛 Report a bug"):
     what = discord.ui.TextInput(label="What happened?", style=discord.TextStyle.paragraph, min_length=10, max_length=1000, placeholder="e.g. My hero fell through the map")
     steps = discord.ui.TextInput(label="How do we make it happen again?", style=discord.TextStyle.paragraph, required=False, max_length=800, placeholder="1. Join  2. Pick Speedster  3. Dash into the wall")
     proof = discord.ui.TextInput(label="Screenshot/video link (optional)", required=False, max_length=300)
-    upload = discord.ui.Label(text="Or upload screenshots/videos (optional)", component=discord.ui.FileUpload(required=False, max_values=3))
+    if HAS_MODAL_UPLOAD:
+        upload = discord.ui.Label(text="Or upload screenshots/videos (optional)", component=discord.ui.FileUpload(required=False, max_values=3))
 
     async def on_submit(self, interaction):
         await interaction.response.defer(ephemeral=True)  # posting can be slow; Discord wants an answer in 3s
@@ -2326,7 +2354,8 @@ class BugModal(SafeModal, title="🐛 Report a bug"):
             embed.add_field(name="Proof", value=self.proof.value.strip()[:1024], inline=False)
         # shortcut: bots may not get the boosted upload limit, so stay under the base 10MB
         files, skipped, room = [], [], min(interaction.guild.filesize_limit, 10_000_000) - 100_000
-        for att in self.upload.component.values:
+        uploaded_atts = self.upload.component.values if HAS_MODAL_UPLOAD else ()
+        for att in uploaded_atts:
             if att.size > room:
                 skipped.append(att.filename)
                 continue
@@ -2409,7 +2438,6 @@ async def flush_giveaway_count(message):
         pass
     finally:
         giveaway_edits.pop(str(message.id), None)
-
 
 
 class GiveawayView(SafeView):
@@ -2616,8 +2644,6 @@ async def setup_hook():
             await bot.tree.sync()
         except discord.HTTPException as e:
             print("WARNING: couldn't clear global slash commands:", repr(e))
-
-
 
 
 # ---------- ERRORS ----------
