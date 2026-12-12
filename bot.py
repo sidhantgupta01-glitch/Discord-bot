@@ -54,18 +54,6 @@ SCAM_FILTER = True               # auto-delete fake Roblox/Discord phishing link
 # With an ID set, renaming the role/channel won't break anything. 0 = use the name above.
 AUTO_ROLE_ID = 1575836061626798172  # Member role ID
 STAFF_ROLE_ID = 1575837257758146601  # Staff Team role ID
-ANNOUNCEMENTS_ROLE_ID = 1579491896852611093
-UPDATES_ROLE_ID = 1579491915488043058
-EVENTS_ROLE_ID = 1579491935394201710
-GIVEAWAYS_ROLE_ID = 1581182844749873224
-LEVEL_ROLE_IDS = {
-    5: 1579491747506163873,    # Rookie
-    10: 1579491771463893094,   # Sidekick
-    25: 1579491796415807528,   # Hero
-    50: 1579491821610868887,   # Legend
-    75: 1579491846714036376,   # Mythic
-    100: 1579491871863087114,  # Immortal
-}
 WELCOME_CHANNEL_ID = 1575831774221697024
 VERIFY_CHANNEL_ID = 1575836219525431386
 LOG_CHANNEL_ID = 1575501381702520832
@@ -120,11 +108,18 @@ def _read_dict(path):
     return data
 
 
-def load_json(path):
-    """Load a JSON object; recover from .bak if the main file is missing or invalid."""
+def load_json(path, create_if_missing=False):
+    """Load a JSON object; recover from .bak if the main file is missing or invalid.
+
+    For explicitly first-run files, create an empty object quietly when neither
+    the main file nor a backup exists. Existing/corrupt data still triggers recovery warnings.
+    """
     try:
         return _read_dict(path)
     except FileNotFoundError:
+        if create_if_missing and not os.path.exists(path + ".bak"):
+            if save_json(path, {}):
+                return {}
         problem = path + " is missing"
         main_exists = False
     except (OSError, ValueError) as e:  # JSONDecodeError is a ValueError
@@ -576,7 +571,7 @@ def defang(text):
 
 # ---------- MODERATION CASE HISTORY ----------
 CASE_FILE = "mod_cases.json"
-mod_cases = load_json(CASE_FILE)  # {guild_id: {"next_id": int, "cases": [...]}}
+mod_cases = load_json(CASE_FILE, create_if_missing=True)  # {guild_id: {"next_id": int, "cases": [...]}}
 
 
 def add_mod_case(guild, moderator, action, target=None, reason="No reason", duration=None, details=None):
@@ -1314,10 +1309,10 @@ async def verifypanel(ctx):
 
 # ---------- PING ROLES ----------
 PING_ROLES = {
-    "pingrole:ann": (ANNOUNCEMENTS_ROLE_ID, "Announcements 📢"),
-    "pingrole:upd": (UPDATES_ROLE_ID, "Updates 🛠️"),
-    "pingrole:evt": (EVENTS_ROLE_ID, "Events 🎉"),
-    "pingrole:gaw": (GIVEAWAYS_ROLE_ID, "Giveaways 🎉"),
+    "pingrole:ann": "Announcements 📢",
+    "pingrole:upd": "Updates 🛠️",
+    "pingrole:evt": "Events 🎉",
+    "pingrole:gaw": "Giveaways 🎉",
 }
 
 
@@ -1395,7 +1390,7 @@ class LeaveRoleView(SafeView):
 class PingRolesView(SafeView):
     def __init__(self):
         super().__init__(timeout=None)
-        for cid, (_role_id, name) in PING_ROLES.items():
+        for cid, name in PING_ROLES.items():
             button = discord.ui.Button(
                 label=name,
                 style=discord.ButtonStyle.blurple,
@@ -1405,8 +1400,8 @@ class PingRolesView(SafeView):
             self.add_item(button)
 
     async def toggle(self, interaction):
-        role_id, name = PING_ROLES[interaction.data["custom_id"]]
-        role = find_role(interaction.guild, role_id, name)
+        name = PING_ROLES[interaction.data["custom_id"]]
+        role = discord.utils.get(interaction.guild.roles, name=name)
 
         if role is None:
             await tell(interaction, "The " + name + " role doesn't exist. Tell an admin.")
@@ -1474,7 +1469,7 @@ async def rolespanel(ctx):
 opening_tickets = set()  # (guild_id, user_id) whose ticket is being made right now (stops double clicks)
 closing_tickets = set()  # channel IDs currently being closed
 TICKET_DELIVERIES_FILE = "ticket_transcript_deliveries.json"
-ticket_transcript_deliveries = load_json(TICKET_DELIVERIES_FILE)  # channel IDs whose transcript was already posted
+ticket_transcript_deliveries = load_json(TICKET_DELIVERIES_FILE, create_if_missing=True)  # channel IDs whose transcript was already posted
 
 TICKET_TYPES = {
     "bug": ("🐛 Bug Report", "Report a bug or glitch"),
@@ -2377,14 +2372,10 @@ async def give_level_role(member, level):
         current_level = current.get("level", 0) if isinstance(current, dict) else 0
         effective_level = max(level, current_level) if isinstance(current_level, int) and not isinstance(current_level, bool) else level
         name = level_role_name(effective_level)
-        reached_level = max((lvl for lvl in LEVEL_ROLES if lvl <= effective_level), default=None)
-        role_id = LEVEL_ROLE_IDS.get(reached_level, 0) if reached_level is not None else 0
-        role = find_role(member.guild, role_id, name) if name else None
+        role = name and discord.utils.get(member.guild.roles, name=name)
         if not role:
-            print("WARNING: level role not found:", name, "- check its configured ID/name")
             return
-        level_role_ids = set(LEVEL_ROLE_IDS.values())
-        old = [r for r in member.roles if (r.id in level_role_ids or r.name in LEVEL_ROLES.values()) and r != role]
+        old = [r for r in member.roles if r.name in LEVEL_ROLES.values() and r != role]
         try:
             if role not in member.roles:
                 await member.add_roles(role, reason="Level " + str(effective_level))
@@ -2944,9 +2935,11 @@ async def log_edit(before, after):
 
 
 # ---------- MEMBER LEAVE / COUNT ----------
-MEMBER_COUNT_PREFIX = "📈・Members: "  # displayed name for the live count channel
-MEMBER_COUNT_CHANNEL_ID = 1579890599799033866  # dedicated member-count voice channel
-member_count_blocked_guilds = set()  # avoid repeating a known Missing Access warning every 10 minutes
+MEMBER_COUNT_PREFIX = "📈・Members: "
+MEMBER_COUNT_CHANNEL_ID = 1579890599799033866
+MEMBER_COUNT_GUILD_ID = 1575494377885798491
+_member_count_warning_sent = False
+_member_count_updates_paused = False
 
 
 @bot.event
@@ -2960,31 +2953,69 @@ async def on_member_remove(member):
 
 @tasks.loop(minutes=10)  # Discord only allows 2 channel renames per 10 minutes
 async def update_member_count():
+    global _member_count_warning_sent, _member_count_updates_paused
+    if _member_count_updates_paused:
+        return
     try:
-        for guild in bot.guilds:
-            if guild.id in member_count_blocked_guilds:
-                continue
-            channel = guild.get_channel(MEMBER_COUNT_CHANNEL_ID) if MEMBER_COUNT_CHANNEL_ID else None
-            if channel is None:
-                # Do not accidentally rename another channel if the configured ID is wrong.
-                continue
-            if not isinstance(channel, discord.VoiceChannel):
-                print("WARNING: configured member-count channel", MEMBER_COUNT_CHANNEL_ID, "is not a voice channel; skipping rename.")
-                member_count_blocked_guilds.add(guild.id)
-                continue
-            name = MEMBER_COUNT_PREFIX + str(guild.member_count)
-            if channel and channel.name != name:
-                try:
-                    await channel.edit(name=name, reason="Member count")
-                except discord.Forbidden as e:
-                    # 50001 means the bot cannot access this channel; retrying every
-                    # loop only floods logs. Fix channel visibility/access, then restart.
-                    member_count_blocked_guilds.add(guild.id)
-                    print("WARNING: member-count updates paused for guild", guild.id,
-                          "because the bot has no access to channel", channel.id,
-                          "(Discord 50001). Check the channel ID and the bot's View Channel / Manage Channels permissions, then restart the bot.")
-                except discord.HTTPException as e:
-                    print("WARNING: couldn't rename the member count channel -", repr(e))
+        # This is an explicitly configured channel ID; do not depend on its name/prefix.
+        guild = bot.get_guild(MEMBER_COUNT_GUILD_ID)
+        if guild is None:
+            if not _member_count_warning_sent:
+                print("WARNING: member-count server not found; check MEMBER_COUNT_GUILD_ID and bot membership")
+                _member_count_warning_sent = True
+            return
+
+        channel = guild.get_channel(MEMBER_COUNT_CHANNEL_ID)
+        if channel is None:
+            try:
+                channel = await guild.fetch_channel(MEMBER_COUNT_CHANNEL_ID)
+            except discord.Forbidden as e:
+                if not _member_count_warning_sent:
+                    print("WARNING: bot cannot access the configured member-count channel; check View Channel and Manage Channels permissions -", repr(e))
+                    _member_count_warning_sent = True
+                _member_count_updates_paused = True
+                return
+            except discord.NotFound as e:
+                if not _member_count_warning_sent:
+                    print("WARNING: configured member-count channel ID was not found in the configured server -", repr(e))
+                    _member_count_warning_sent = True
+                _member_count_updates_paused = True
+                return
+
+        if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+            if not _member_count_warning_sent:
+                print("WARNING: configured member-count channel is not a voice/stage channel; check MEMBER_COUNT_CHANNEL_ID")
+                _member_count_warning_sent = True
+            _member_count_updates_paused = True
+            return
+
+        me = guild.me
+        if me is None:
+            return
+        perms = channel.permissions_for(me)
+        if not perms.view_channel or not perms.manage_channels:
+            if not _member_count_warning_sent:
+                print("WARNING: member-count channel requires View Channel and Manage Channels; updates paused")
+                _member_count_warning_sent = True
+            _member_count_updates_paused = True
+            return
+
+        count = guild.member_count
+        if count is None:
+            count = len(guild.members)
+        name = MEMBER_COUNT_PREFIX + str(count)
+        if channel.name != name:
+            try:
+                await channel.edit(name=name, reason="Update live server member count")
+                print("Updated member-count channel:", name)
+            except discord.Forbidden as e:
+                if not _member_count_warning_sent:
+                    print("WARNING: Discord denied the member-count channel rename (check channel permissions/ownership) -", repr(e))
+                    _member_count_warning_sent = True
+                _member_count_updates_paused = True
+            except discord.HTTPException as e:
+                # Do not permanently pause on rate limits or transient API errors.
+                print("WARNING: temporary member-count channel rename failure -", repr(e))
     except Exception:  # an error would stop tasks.loop for good
         logging.exception("update_member_count failed")
 
@@ -3226,7 +3257,7 @@ BUG_COOLDOWN_FILE = "bug_cooldowns.json"
 
 
 def load_bug_cooldowns():
-    raw = load_json(BUG_COOLDOWN_FILE)
+    raw = load_json(BUG_COOLDOWN_FILE, create_if_missing=True)
     now = time.time()
     cleaned = {}
     for uid, stamp in raw.items():
@@ -3556,7 +3587,7 @@ async def giveaway(ctx, minutes: int, winners: int, *, prize: str):
     prize = discord.utils.escape_markdown(prize[:200])
     end = int(time.time()) + minutes * 60
     g = {"guild": ctx.guild.id, "channel": ctx.channel.id, "prize": prize, "winners": winners, "end": end, "host": ctx.author.id, "entrants": []}
-    giveaway_role = find_role(ctx.guild, GIVEAWAYS_ROLE_ID, "Giveaways 🎉")
+    giveaway_role = discord.utils.get(ctx.guild.roles, name="Giveaways 🎉")
     ping_content = giveaway_role.mention if giveaway_role else None
     try:
         msg = await ctx.channel.send(
