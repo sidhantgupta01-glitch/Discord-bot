@@ -326,41 +326,114 @@ async def on_member_join(member):
 
 # ---------- HELP ----------
 HELP = {
-    "🎮 General": [("game", "Link to our Roblox game"), ("suggest", "Suggest an idea"), ("bugreport", "Report a game bug"), ("rank", "Your level and XP"), ("leaderboard", "Top 10 members")],
-    "🕹️ Games": [("trivia", "Endless trivia, pick any topic"), ("triviatop", "Best trivia streaks"), ("guess", "Guess the number 1-50")],
-    "🛡️ Moderation": [("warn", "Warn a member"), ("warnings", "See someone's warnings"), ("delwarn", "Delete one warning by number"), ("clearwarns", "Remove all of someone's warnings"), ("userinfo", "Info card for a member"),
-                      ("timeout", "Timeout a member"), ("untimeout", "Remove a member's timeout"),
-                      ("kick", "Kick a member"), ("ban", "Ban a member"), ("clear", "Delete messages"), ("lock", "Lock this channel"), ("unlock", "Unlock this channel")],
-    "🎫 Tickets (Staff)": [("add", "Add a member to this ticket"), ("remove", "Remove a member from this ticket")],
-    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("rolespanel", "Post the ping-role buttons"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules"), ("infopanel", "Post the server info panel"), ("gamepanel", "Post the game info panel"), ("giveaway", "Start a giveaway"), ("endgiveaway", "End a giveaway early")],
+    "🎮 Members": [
+        ("game", "Link to our Roblox game"),
+        ("suggest", "Suggest an idea"),
+        ("bugreport", "Report a game bug"),
+        ("rank", "Your level and XP"),
+        ("leaderboard", "Top 10 members"),
+        ("trivia", "Endless trivia, pick any topic"),
+        ("triviatop", "Best trivia streaks"),
+        ("guess", "Guess the number 1-50"),
+    ],
+    "🛡️ Moderators": [
+        ("warn", "Warn a member"),
+        ("warnings", "See someone's warnings"),
+        ("delwarn", "Delete one warning by number"),
+        ("clearwarns", "Remove all of someone's warnings"),
+        ("userinfo", "Info card for a member"),
+        ("timeout", "Timeout a member"),
+        ("untimeout", "Remove a member's timeout"),
+        ("kick", "Kick a member"),
+        ("ban", "Ban a member"),
+        ("clear", "Delete messages"),
+        ("lock", "Lock this channel"),
+        ("unlock", "Unlock this channel"),
+    ],
+    "🎫 Staff": [
+        ("add", "Add a member to this ticket"),
+        ("remove", "Remove a member from this ticket"),
+    ],
+    "⚙️ Admin": [
+        ("ping", "Check the bot is online"),
+        ("verifypanel", "Post the verify button"),
+        ("rolespanel", "Post the ping-role buttons"),
+        ("ticketpanel", "Post the ticket button"),
+        ("rules", "Post the server rules"),
+        ("infopanel", "Post the server info panel"),
+        ("gamepanel", "Post the game info panel"),
+        ("giveaway", "Start a giveaway"),
+        ("endgiveaway", "End a giveaway early"),
+    ],
+}
+
+# Match each moderation command to the same Discord permission used by its decorator.
+HELP_COMMAND_PERMISSIONS = {
+    "warn": "kick_members",
+    "warnings": "kick_members",
+    "delwarn": "kick_members",
+    "clearwarns": "kick_members",
+    "userinfo": "kick_members",
+    "kick": "kick_members",
+    "ban": "ban_members",
+    "timeout": "moderate_members",
+    "untimeout": "moderate_members",
+    "clear": "manage_messages",
+    "lock": "manage_channels",
+    "unlock": "manage_channels",
 }
 
 
-@bot.hybrid_command(description="Show all bot commands")
+@bot.hybrid_command(description="Show commands available to you")
 async def help(ctx):
     perms = ctx.author.guild_permissions if ctx.guild else None
-    permission_for_command = {
-        "warn": "kick_members", "warnings": "kick_members", "delwarn": "kick_members",
-        "clearwarns": "kick_members", "userinfo": "kick_members",
-        "kick": "kick_members", "ban": "ban_members",
-        "timeout": "moderate_members", "untimeout": "moderate_members",
-        "clear": "manage_messages", "lock": "manage_channels", "unlock": "manage_channels",
-    }
-    staff_only = {"add", "remove"}
-    embed = make_embed("📖 Commands", "Type `/` and pick a command, or use `!` before it.", BLUE)
-    for section, cmds in HELP.items():
-        if section == "⚙️ Admin" and not (perms and perms.administrator):
-            continue
-        visible = []
-        for command_name, description in cmds:
-            if command_name in staff_only and not is_staff(ctx.author):
-                continue
-            required_permission = permission_for_command.get(command_name)
-            if required_permission and not (perms and (getattr(perms, required_permission, False) or perms.administrator)):
-                continue
-            visible.append("`/" + command_name + "` — " + description)
-        if visible:
-            embed.add_field(name=section, value="\n".join(visible), inline=False)
+    is_admin = bool(perms and perms.administrator)
+    embed = make_embed(
+        "📖 Commands",
+        "These are the commands available to your permissions. "
+        "Type `/` to use a command, or use `!` before it.",
+        BLUE,
+    )
+
+    # Everyone sees the public commands.
+    member_commands = [
+        "`/" + name + "` — " + description
+        for name, description in HELP["🎮 Members"]
+    ]
+    if member_commands:
+        embed.add_field(name="🎮 Members", value="\n".join(member_commands), inline=False)
+
+    # Show only moderation commands the person can actually run.
+    moderation_commands = []
+    for name, description in HELP["🛡️ Moderators"]:
+        required_permission = HELP_COMMAND_PERMISSIONS[name]
+        if is_admin or (perms and getattr(perms, required_permission, False)):
+            moderation_commands.append("`/" + name + "` — " + description)
+    if moderation_commands:
+        embed.add_field(
+            name="🛡️ Moderators",
+            value="\n".join(moderation_commands),
+            inline=False,
+        )
+
+    # Ticket add/remove are checked against the configured Staff role in the command itself.
+    if ctx.guild and is_staff(ctx.author):
+        staff_commands = [
+            "`/" + name + "` — " + description
+            for name, description in HELP["🎫 Staff"]
+        ]
+        if staff_commands:
+            embed.add_field(name="🎫 Staff", value="\n".join(staff_commands), inline=False)
+
+    # Admin commands are shown only to administrators.
+    if is_admin:
+        admin_commands = [
+            "`/" + name + "` — " + description
+            for name, description in HELP["⚙️ Admin"]
+        ]
+        if admin_commands:
+            embed.add_field(name="⚙️ Admin", value="\n".join(admin_commands), inline=False)
+
     if bot.user:
         embed.set_thumbnail(url=bot.user.display_avatar.url)
     await reply(ctx, embed, private=True)
