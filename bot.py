@@ -39,7 +39,8 @@ VERIFY_CHANNEL = "verify"        # name of your verify channel (for the welcome 
 AUTO_ROLE = "Member"             # role given after verifying
 STAFF_ROLE = "Staff Team 🎖️"     # role that can see tickets
 TICKET_CATEGORY = "🎫 SUPPORT"   # category tickets go in
-LOG_CHANNEL = "logs"             # where warns/kicks/bans/tickets get logged
+LOG_CHANNEL = "logs"             # where moderation, ticket, and message logs are sent
+BOT_BACKUP_CHANNEL = "bot-backup"  # private channel for bot data backups
 NO_XP_CHANNELS = ["bot-commands"]  # channels that give no XP (tickets are skipped too)
 MIN_XP_LENGTH = 5                # messages shorter than this give no XP
 SCAM_FILTER = True               # auto-delete fake Roblox/Discord phishing links
@@ -51,6 +52,7 @@ STAFF_ROLE_ID = 0
 WELCOME_CHANNEL_ID = 1575831774221697024
 VERIFY_CHANNEL_ID = 1575836219525431386
 LOG_CHANNEL_ID = 1575501381702520832
+BOT_BACKUP_CHANNEL_ID = 1581198199245512704
 
 # colours used in every embed
 BLUE = discord.Color.from_rgb(88, 101, 242)
@@ -337,16 +339,28 @@ HELP = {
 @bot.hybrid_command(description="Show all bot commands")
 async def help(ctx):
     perms = ctx.author.guild_permissions if ctx.guild else None
-    is_mod = perms and (perms.kick_members or perms.ban_members or perms.manage_messages or perms.manage_channels or perms.moderate_members)
+    permission_for_command = {
+        "warn": "kick_members", "warnings": "kick_members", "delwarn": "kick_members",
+        "clearwarns": "kick_members", "userinfo": "kick_members",
+        "kick": "kick_members", "ban": "ban_members",
+        "timeout": "moderate_members", "untimeout": "moderate_members",
+        "clear": "manage_messages", "lock": "manage_channels", "unlock": "manage_channels",
+    }
+    staff_only = {"add", "remove"}
     embed = make_embed("📖 Commands", "Type `/` and pick a command, or use `!` before it.", BLUE)
     for section, cmds in HELP.items():
-        if section == "🛡️ Moderation" and not is_mod:
-            continue
-        if section == "🎫 Tickets (Staff)" and not is_staff(ctx.author):
-            continue
         if section == "⚙️ Admin" and not (perms and perms.administrator):
             continue
-        embed.add_field(name=section, value="\n".join("`/" + c + "` — " + d for c, d in cmds), inline=False)
+        visible = []
+        for command_name, description in cmds:
+            if command_name in staff_only and not is_staff(ctx.author):
+                continue
+            required_permission = permission_for_command.get(command_name)
+            if required_permission and not (perms and (getattr(perms, required_permission, False) or perms.administrator)):
+                continue
+            visible.append("`/" + command_name + "` — " + description)
+        if visible:
+            embed.add_field(name=section, value="\n".join(visible), inline=False)
     if bot.user:
         embed.set_thumbnail(url=bot.user.display_avatar.url)
     await reply(ctx, embed, private=True)
@@ -2516,8 +2530,21 @@ async def daily_backup():
                 pass
             except OSError as e:
                 print("WARNING: couldn't read", p, "for backup -", repr(e))
-        if files and not await log(bot.guilds[0], "💾 Daily backup", "Data files as of <t:" + str(int(time.time())) + ":f>. Keep these if the host ever loses them.", files=files):
-            print("WARNING: daily backup couldn't be posted")
+        if files:
+            guild = bot.guilds[0]
+            backup_channel = find_channel(guild, BOT_BACKUP_CHANNEL_ID, BOT_BACKUP_CHANNEL)
+            if backup_channel is None:
+                print("WARNING: daily backup channel not found")
+                return
+            try:
+                embed = make_embed(
+                    "💾 Daily backup",
+                    "Data files as of <t:" + str(int(time.time())) + ":f>. Keep these files safe in case the bot host loses its data.",
+                    BLUE,
+                )
+                await backup_channel.send(embed=embed, files=files)
+            except discord.HTTPException as e:
+                print("WARNING: daily backup couldn't be posted -", repr(e))
     except Exception:  # an error would stop tasks.loop for good
         logging.exception("daily_backup failed")
 
