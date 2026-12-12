@@ -346,9 +346,15 @@ HELP = {
         ("untimeout", "Remove a member's timeout"),
         ("kick", "Kick a member"),
         ("ban", "Ban a member"),
+        ("unban", "Unban a user by Discord ID"),
         ("clear", "Delete messages"),
         ("lock", "Lock this channel"),
         ("unlock", "Unlock this channel"),
+        ("case", "Look up a moderation case by ID"),
+        ("cases", "See a member's recent moderation history"),
+        ("caseuser", "Search a user's full history by Discord ID"),
+        ("case-mod", "Filter cases by moderator"),
+        ("case-note", "Add an internal note to a case"),
     ],
     "🎫 Staff": [
         ("add", "Add a member to this ticket"),
@@ -376,11 +382,17 @@ HELP_COMMAND_PERMISSIONS = {
     "userinfo": "kick_members",
     "kick": "kick_members",
     "ban": "ban_members",
+    "unban": "ban_members",
     "timeout": "moderate_members",
     "untimeout": "moderate_members",
     "clear": "manage_messages",
     "lock": "manage_channels",
     "unlock": "manage_channels",
+    "case": "kick_members",
+    "cases": "kick_members",
+    "caseuser": "kick_members",
+    "case-mod": "kick_members",
+    "case-note": "kick_members",
 }
 
 
@@ -528,6 +540,212 @@ def defang(text):
     return URL_RE.sub(lambda m: m.group(0).replace(".", "[.]"), text)[:500]
 
 
+# ---------- MODERATION CASE HISTORY ----------
+CASE_FILE = "mod_cases.json"
+mod_cases = load_json(CASE_FILE)  # {guild_id: {"next_id": int, "cases": [...]}}
+
+
+def add_mod_case(guild, moderator, action, target=None, reason="No reason", duration=None, details=None):
+    """Persist a case after a moderation action succeeds. Returns its ID, or None on save failure."""
+    guild_key = str(guild.id)
+    bucket = mod_cases.get(guild_key)
+    if not isinstance(bucket, dict):
+        bucket = {"next_id": 1, "cases": []}
+        mod_cases[guild_key] = bucket
+    records = bucket.get("cases")
+    if not isinstance(records, list):
+        records = bucket["cases"] = []
+    valid_ids = [
+        item.get("id") for item in records
+        if isinstance(item, dict) and isinstance(item.get("id"), int) and not isinstance(item.get("id"), bool)
+    ]
+    saved_next = bucket.get("next_id", 1)
+    if not isinstance(saved_next, int) or isinstance(saved_next, bool) or saved_next < 1:
+        saved_next = 1
+    case_id = max([saved_next - 1] + valid_ids) + 1
+    record = {
+        "id": case_id,
+        "action": str(action)[:40],
+        "target_id": target.id if target else None,
+        "target_name": str(target)[:100] if target else None,
+        "moderator_id": moderator.id,
+        "moderator_name": str(moderator)[:100],
+        "reason": str(reason or "No reason")[:500],
+        "duration": str(duration)[:100] if duration else None,
+        "details": str(details)[:500] if details else None,
+        "time": int(time.time()),
+    }
+    records.append(record)
+    old_next = bucket.get("next_id")
+    bucket["next_id"] = case_id + 1
+    if not save_json(CASE_FILE, mod_cases):
+        records.pop()
+        if old_next is None:
+            bucket.pop("next_id", None)
+        else:
+            bucket["next_id"] = old_next
+        if not records and old_next is None:
+            mod_cases.pop(guild_key, None)
+        return None
+    return case_id
+
+
+def get_guild_cases(guild_id):
+    bucket = mod_cases.get(str(guild_id), {})
+    records = bucket.get("cases", []) if isinstance(bucket, dict) else []
+    return [item for item in records if isinstance(item, dict)] if isinstance(records, list) else []
+
+
+def case_description(record):
+    target_id = record.get("target_id")
+    target_name = record.get("target_name")
+    if target_id:
+        target = (str(target_name) + " · " if target_name else "") + "<@" + str(target_id) + "> (`" + str(target_id) + "`)"
+    else:
+        target = str(record.get("details") or "No target")
+    lines = [
+        "**Action:** " + str(record.get("action", "Unknown")),
+        "**Target:** " + target,
+        "**Moderator:** <@" + str(record.get("moderator_id", "unknown")) + ">",
+        "**Reason:** " + str(record.get("reason", "No reason"))[:700],
+    ]
+    if record.get("duration"):
+        lines.append("**Duration:** " + str(record["duration"]))
+    if record.get("details") and record.get("target_id"):
+        lines.append("**Details:** " + str(record["details"])[:500])
+    if record.get("time"):
+        lines.append("**When:** <t:" + str(int(record["time"])) + ":F> (<t:" + str(int(record["time"])) + ":R>)")
+    notes = record.get("notes", [])
+    if isinstance(notes, list) and notes:
+        lines.append("\n**Staff notes (latest 5):**")
+        for note in notes[-5:]:
+            if not isinstance(note, dict):
+                continue
+            note_time = note.get("time")
+            when = " · <t:" + str(int(note_time)) + ":R>" if isinstance(note_time, (int, float)) else ""
+            lines.append("• <@" + str(note.get("by", "unknown")) + ">" + when + "\n  " + str(note.get("text", ""))[:350])
+    return "\n".join(lines)[:4000]
+
+
+def case_list_embed(title, records, page, page_size=10):
+    total_pages = max(1, (len(records) + page_size - 1) // page_size)
+    start = (page - 1) * page_size
+    selected = records[start:start + page_size]
+    lines = []
+    for record in selected:
+        when = " · <t:" + str(int(record["time"])) + ":R>" if isinstance(record.get("time"), (int, float)) else ""
+        reason = str(record.get("reason", "No reason")).replace("\n", " ")[:120]
+        target_id = record.get("target_id")
+        target = "<@" + str(target_id) + ">" if target_id else str(record.get("details") or "Server action")
+        lines.append("**#" + str(record.get("id")) + "** · **" + str(record.get("action", "Unknown")) + "** · " + target + when + "\n> " + reason)
+    description = "\n\n".join(lines) if lines else "No matching cases."
+    embed = make_embed(title, description, BLUE)
+    embed.set_footer(text="Page " + str(page) + "/" + str(total_pages) + " · " + str(len(records)) + " total case(s)")
+    return embed
+
+
+@bot.hybrid_command(name="case", description="Look up a moderation case by ID")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def case_lookup(ctx, case_id: int):
+    if case_id < 1:
+        await reply(ctx, make_embed("❌ Invalid case", "Case IDs start at 1.", RED), private=True)
+        return
+    record = next((item for item in get_guild_cases(ctx.guild.id) if item.get("id") == case_id), None)
+    if record is None:
+        await reply(ctx, make_embed("❌ Case not found", "There is no case **#" + str(case_id) + "** in this server.", RED), private=True)
+        return
+    await reply(ctx, make_embed("📁 Case #" + str(case_id), case_description(record), BLUE), private=True)
+
+
+@bot.hybrid_command(name="cases", description="See a member's recent moderation history")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def cases(ctx, member: discord.Member):
+    records = [item for item in get_guild_cases(ctx.guild.id) if item.get("target_id") == member.id]
+    records = sorted(records, key=lambda item: item.get("id", 0), reverse=True)
+    if not records:
+        await reply(ctx, make_embed("📁 No cases", member.mention + " has no recorded moderation cases.", GREEN), private=True)
+        return
+    await reply(ctx, case_list_embed("📁 Moderation history: " + member.display_name, records, 1), private=True)
+
+
+@bot.hybrid_command(name="caseuser", description="Search all cases for a user by their Discord ID")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def caseuser(ctx, user_id: str, page: int = 1):
+    if not user_id.isdigit() or len(user_id) < 17 or len(user_id) > 20:
+        await reply(ctx, make_embed("❌ Invalid user ID", "Enter the user's numeric Discord ID (17–20 digits).", RED), private=True)
+        return
+    if page < 1:
+        await reply(ctx, make_embed("❌ Invalid page", "Page must be 1 or higher.", RED), private=True)
+        return
+    uid = int(user_id)
+    records = [item for item in get_guild_cases(ctx.guild.id) if item.get("target_id") == uid]
+    records.sort(key=lambda item: item.get("id", 0), reverse=True)
+    if not records:
+        await reply(ctx, make_embed("📁 No cases", "No moderation cases were found for user ID `" + user_id + "`.", GREEN), private=True)
+        return
+    total_pages = max(1, (len(records) + 9) // 10)
+    if page > total_pages:
+        await reply(ctx, make_embed("❌ Invalid page", "That user has " + str(total_pages) + " page(s) of cases.", RED), private=True)
+        return
+    await reply(ctx, case_list_embed("📁 Cases for user " + user_id, records, page), private=True)
+
+
+@bot.hybrid_command(name="case-mod", description="Filter moderation cases by the staff member who performed them")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def case_mod(ctx, moderator: discord.Member, page: int = 1):
+    if page < 1:
+        await reply(ctx, make_embed("❌ Invalid page", "Page must be 1 or higher.", RED), private=True)
+        return
+    records = [item for item in get_guild_cases(ctx.guild.id) if item.get("moderator_id") == moderator.id]
+    records.sort(key=lambda item: item.get("id", 0), reverse=True)
+    if not records:
+        await reply(ctx, make_embed("📁 No cases", "No moderation actions were recorded for " + moderator.mention + ".", GREEN), private=True)
+        return
+    total_pages = max(1, (len(records) + 9) // 10)
+    if page > total_pages:
+        await reply(ctx, make_embed("❌ Invalid page", "That moderator has " + str(total_pages) + " page(s) of cases.", RED), private=True)
+        return
+    await reply(ctx, case_list_embed("📁 Cases by " + moderator.display_name, records, page), private=True)
+
+
+@bot.hybrid_command(name="case-note", description="Add an internal staff note to a moderation case")
+@commands.guild_only()
+@commands.has_permissions(kick_members=True)
+@discord.app_commands.default_permissions(kick_members=True)
+async def case_note(ctx, case_id: int, *, note: str):
+    note = note.strip()
+    if case_id < 1 or not note or len(note) > 500:
+        await reply(ctx, make_embed("❌ Invalid note", "Use a case ID above 0 and a note containing 1–500 characters.", RED), private=True)
+        return
+    bucket = mod_cases.get(str(ctx.guild.id))
+    records = bucket.get("cases", []) if isinstance(bucket, dict) else []
+    record = next((item for item in records if isinstance(item, dict) and item.get("id") == case_id), None)
+    if record is None:
+        await reply(ctx, make_embed("❌ Case not found", "There is no case **#" + str(case_id) + "** in this server.", RED), private=True)
+        return
+    notes = record.get("notes")
+    if not isinstance(notes, list):
+        notes = record["notes"] = []
+    entry = {"by": ctx.author.id, "moderator_name": str(ctx.author)[:100], "text": note, "time": int(time.time())}
+    notes.append(entry)
+    if not save_json(CASE_FILE, mod_cases):
+        notes.pop()
+        if not notes:
+            record.pop("notes", None)
+        await reply(ctx, make_embed("❌ Note not saved", SAVE_FAILED, RED), private=True)
+        return
+    await reply(ctx, make_embed("📝 Note added", "Added an internal note to case **#" + str(case_id) + "**. The original action, target and reason were not changed.", GREEN), private=True)
+    await log(ctx.guild, "📝 Case note added", "Case: #" + str(case_id) + "\nBy: " + ctx.author.mention + "\nNote: " + note, BLUE)
+
+
 # ---------- MODERATION ----------
 def can_punish(ctx, member):
     """Returns an error message, or None if it's allowed."""
@@ -560,11 +778,13 @@ async def kick(ctx, member: discord.Member, *, reason: str = "No reason"):
     except discord.HTTPException:
         await reply(ctx, make_embed("❌ Error", "Discord didn't accept that kick. Try again in a moment.", RED), private=True)
         return
+    case_id = add_mod_case(ctx.guild, ctx.author, "Kick", member, reason)
     embed = make_embed("👢 Member kicked", member.mention + " was kicked.", RED)
     embed.add_field(name="Reason", value=reason)
     embed.add_field(name="By", value=ctx.author.mention)
+    embed.add_field(name="Case", value="#" + str(case_id) if case_id else "Not saved ⚠️")
     await reply(ctx, embed)
-    await log(ctx.guild, "👢 Kick", str(member) + " (" + str(member.id) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, RED)
+    await log(ctx.guild, "👢 Kick", "Case: #" + str(case_id or "not saved") + "\n" + str(member) + " (" + str(member.id) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, RED)
 
 
 @bot.hybrid_command(description="Ban a member")
@@ -585,11 +805,50 @@ async def ban(ctx, member: discord.Member, *, reason: str = "No reason"):
     except discord.HTTPException:
         await reply(ctx, make_embed("❌ Error", "Discord didn't accept that ban. Try again in a moment.", RED), private=True)
         return
+    case_id = add_mod_case(ctx.guild, ctx.author, "Ban", member, reason)
     embed = make_embed("🔨 Member banned", member.mention + " was banned.", RED)
     embed.add_field(name="Reason", value=reason)
     embed.add_field(name="By", value=ctx.author.mention)
+    embed.add_field(name="Case", value="#" + str(case_id) if case_id else "Not saved ⚠️")
     await reply(ctx, embed)
-    await log(ctx.guild, "🔨 Ban", str(member) + " (" + str(member.id) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, RED)
+    await log(ctx.guild, "🔨 Ban", "Case: #" + str(case_id or "not saved") + "\n" + str(member) + " (" + str(member.id) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, RED)
+
+
+@bot.hybrid_command(name="unban", description="Unban a user by their Discord ID")
+@commands.guild_only()
+@commands.has_permissions(ban_members=True)
+@discord.app_commands.default_permissions(ban_members=True)
+async def unban(ctx, user_id: str, *, reason: str = "No reason"):
+    reason = reason[:400]
+    if not user_id.isdigit() or len(user_id) < 17 or len(user_id) > 20:
+        await reply(ctx, make_embed("❌ Invalid user ID", "Enter the user's numeric Discord ID (17–20 digits).", RED), private=True)
+        return
+    try:
+        ban_entry = await ctx.guild.fetch_ban(discord.Object(id=int(user_id)))
+    except discord.NotFound:
+        await reply(ctx, make_embed("❌ User not banned", "I couldn't find an active ban for that user ID.", RED), private=True)
+        return
+    except discord.Forbidden:
+        await reply(ctx, make_embed("❌ Missing permission", "I need permission to view the server's ban list and unban members.", RED), private=True)
+        return
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Error", "Discord couldn't check the ban list. Try again in a moment.", RED), private=True)
+        return
+    try:
+        await ctx.guild.unban(ban_entry.user, reason=str(ctx.author) + ": " + reason)
+    except discord.Forbidden:
+        await reply(ctx, make_embed("❌ Missing permission", "I don't have permission to unban members.", RED), private=True)
+        return
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Error", "Discord didn't accept that unban. Try again in a moment.", RED), private=True)
+        return
+    case_id = add_mod_case(ctx.guild, ctx.author, "Unban", ban_entry.user, reason)
+    embed = make_embed("✅ Member unbanned", str(ban_entry.user) + " (`" + str(ban_entry.user.id) + "`) was unbanned.", GREEN)
+    embed.add_field(name="Reason", value=reason)
+    embed.add_field(name="By", value=ctx.author.mention)
+    embed.add_field(name="Case", value="#" + str(case_id) if case_id else "Not saved ⚠️")
+    await reply(ctx, embed)
+    await log(ctx.guild, "✅ Member unbanned", "Case: #" + str(case_id or "not saved") + "\n" + str(ban_entry.user) + " (" + str(ban_entry.user.id) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, GREEN)
 
 
 @bot.hybrid_command(description="Timeout a member so they can't talk (in minutes)")
@@ -617,15 +876,17 @@ async def timeout(ctx, member: discord.Member, minutes: int, *, reason: str = "N
         await reply(ctx, make_embed("❌ Error", "Discord didn't accept that timeout. Try again in a moment.", RED), private=True)
         return
     dur = format_duration(minutes)
+    case_id = add_mod_case(ctx.guild, ctx.author, "Timeout", member, reason, duration=dur)
     embed = make_embed("⏳ Member timed out", member.mention + " was timed out for **" + dur + "**.", GOLD)
     embed.add_field(name="Reason", value=reason)
     embed.add_field(name="By", value=ctx.author.mention)
+    embed.add_field(name="Case", value="#" + str(case_id) if case_id else "Not saved ⚠️")
     await reply(ctx, embed)
     try:
         await member.send(embed=make_embed("⏳ You were timed out in " + ctx.guild.name, "Duration: **" + dur + "**\nReason: " + reason, GOLD))
     except discord.HTTPException:
         pass
-    await log(ctx.guild, "⏳ Timeout", str(member) + " (" + str(member.id) + ")\nDuration: " + dur + "\nBy: " + ctx.author.mention + "\nReason: " + reason, GOLD)
+    await log(ctx.guild, "⏳ Timeout", "Case: #" + str(case_id or "not saved") + "\n" + str(member) + " (" + str(member.id) + ")\nDuration: " + dur + "\nBy: " + ctx.author.mention + "\nReason: " + reason, GOLD)
 
 
 @bot.hybrid_command(description="Remove a timeout from a member")
@@ -649,10 +910,12 @@ async def untimeout(ctx, member: discord.Member, *, reason: str = "No reason"):
     except discord.HTTPException:
         await reply(ctx, make_embed("❌ Error", "Discord didn't accept that change. Try again in a moment.", RED), private=True)
         return
+    case_id = add_mod_case(ctx.guild, ctx.author, "Untimeout", member, reason)
     embed = make_embed("✅ Timeout removed", member.mention + " can talk again.", GREEN)
     embed.add_field(name="By", value=ctx.author.mention)
+    embed.add_field(name="Case", value="#" + str(case_id) if case_id else "Not saved ⚠️")
     await reply(ctx, embed)
-    await log(ctx.guild, "✅ Untimeout", str(member) + " (" + str(member.id) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, GREEN)
+    await log(ctx.guild, "✅ Untimeout", "Case: #" + str(case_id or "not saved") + "\n" + str(member) + " (" + str(member.id) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, GREEN)
 
 
 @bot.hybrid_command(description="Delete messages (1-100)")
@@ -683,7 +946,8 @@ async def clear(ctx, amount: int):
     except discord.HTTPException:
         await reply(ctx, make_embed("❌ Error", "Discord couldn't delete those messages. Try a smaller amount.", RED), private=True)
         return
-    await log(ctx.guild, "🧹 Clear", ctx.author.mention + " cleared **" + str(count) + "** message(s) in " + ctx.channel.mention)
+    case_id = add_mod_case(ctx.guild, ctx.author, "Clear messages", None, "Bulk message deletion", details=ctx.channel.mention + " · " + str(count) + " message(s) deleted")
+    await log(ctx.guild, "🧹 Clear", "Case: #" + str(case_id or "not saved") + "\n" + ctx.author.mention + " cleared **" + str(count) + "** message(s) in " + ctx.channel.mention)
 
 
 LOCK_FILE = "locks.json"
@@ -813,8 +1077,14 @@ async def set_lock(ctx, locked, reason):
         if not save_json(LOCK_FILE, locks):
             embed.description += "\n⚠️ The channel is unlocked, but I couldn't update my saved lock list."
 
+    case_id = add_mod_case(
+        ctx.guild, ctx.author, "Channel lock" if locked else "Channel unlock", None,
+        reason if locked else "Channel unlocked",
+        details=ctx.channel.mention,
+    )
+    embed.add_field(name="Case", value="#" + str(case_id) if case_id else "Not saved ⚠️")
     await reply(ctx, embed)
-    await log(ctx.guild, embed.title, ctx.channel.mention + " by " + ctx.author.mention + ("\nReason: " + reason if locked else ""))
+    await log(ctx.guild, embed.title, "Case: #" + str(case_id or "not saved") + "\n" + ctx.channel.mention + " by " + ctx.author.mention + ("\nReason: " + reason if locked else ""))
 
 
 # ---------- WARNINGS ----------
@@ -865,15 +1135,17 @@ async def warn(ctx, member: discord.Member, *, reason: str = "No reason"):
         user_warns.pop()
         await reply(ctx, make_embed("❌ Warning not saved", SAVE_FAILED, RED), private=True)
         return
+    case_id = add_mod_case(ctx.guild, ctx.author, "Warn", member, reason)
     embed = make_embed("⚠️ Member warned", member.mention + " now has **" + str(len(user_warns)) + "** warning(s).", GOLD)
     embed.add_field(name="Reason", value=reason)
     embed.add_field(name="By", value=ctx.author.mention)
+    embed.add_field(name="Case", value="#" + str(case_id) if case_id else "Not saved ⚠️")
     await reply(ctx, embed)
     try:
         await member.send(embed=make_embed("⚠️ You were warned in " + ctx.guild.name, "Reason: " + reason, GOLD))
     except discord.HTTPException:
         pass  # their DMs are closed
-    await log(ctx.guild, "⚠️ Warn", member.mention + " (warning #" + str(len(user_warns)) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, GOLD)
+    await log(ctx.guild, "⚠️ Warn", "Case: #" + str(case_id or "not saved") + "\n" + member.mention + " (warning #" + str(len(user_warns)) + ")\nBy: " + ctx.author.mention + "\nReason: " + reason, GOLD)
 
 
 @bot.hybrid_command(description="See a member's warnings")
@@ -920,8 +1192,9 @@ async def delwarn(ctx, member: discord.Member, number: int):
         await reply(ctx, make_embed("❌ Not removed", SAVE_FAILED, RED), private=True)
         return
     reason = str(removed.get("reason", "No reason"))[:200]
-    await reply(ctx, make_embed("✅ Warning removed", "Removed warning **#" + str(number) + "** from " + member.mention + ":\n> " + reason, GREEN), private=True)
-    await log(ctx.guild, "✅ Warning deleted", member.mention + " (warning #" + str(number) + ")\nBy: " + ctx.author.mention + "\nOriginal reason: " + reason, GREEN)
+    case_id = add_mod_case(ctx.guild, ctx.author, "Delete warning", member, "Removed warning #" + str(number) + ": " + reason)
+    await reply(ctx, make_embed("✅ Warning removed", "Removed warning **#" + str(number) + "** from " + member.mention + ":\n> " + reason + "\nCase: **#" + str(case_id or "not saved") + "**", GREEN), private=True)
+    await log(ctx.guild, "✅ Warning deleted", "Case: #" + str(case_id or "not saved") + "\n" + member.mention + " (warning #" + str(number) + ")\nBy: " + ctx.author.mention + "\nOriginal reason: " + reason, GREEN)
 
 
 @bot.hybrid_command(description="Remove all of a member's warnings")
@@ -940,8 +1213,9 @@ async def clearwarns(ctx, member: discord.Member):
             g[str(member.id)] = old
         await reply(ctx, make_embed("❌ Not cleared", SAVE_FAILED, RED), private=True)
         return
-    await reply(ctx, make_embed("✅ Warnings cleared", member.mention + " has a clean record.", GREEN), private=True)
-    await log(ctx.guild, "✅ Warnings cleared", member.mention + "\nBy: " + ctx.author.mention, GREEN)
+    case_id = add_mod_case(ctx.guild, ctx.author, "Clear warnings", member, "All warnings removed")
+    await reply(ctx, make_embed("✅ Warnings cleared", member.mention + " has a clean record.\nCase: **#" + str(case_id or "not saved") + "**", GREEN), private=True)
+    await log(ctx.guild, "✅ Warnings cleared", "Case: #" + str(case_id or "not saved") + "\n" + member.mention + "\nBy: " + ctx.author.mention, GREEN)
 
 
 async def remove_old_panel(channel, title):
@@ -2079,7 +2353,6 @@ async def on_message(message):
 
     if await scam_check(message):
         return
-
     parent_name = message.channel.parent.name if isinstance(message.channel, discord.Thread) and message.channel.parent else ""
     in_ticket = ticket_owner(message.channel) is not None or (
         isinstance(message.channel, discord.Thread) and ticket_owner(message.channel.parent) is not None)
@@ -2583,7 +2856,7 @@ async def update_member_count():
 
 
 # ---------- DAILY BACKUP ----------
-BACKUP_FILES = (XP_FILE, WARN_FILE, LOCK_FILE, TRIVIA_FILE, "giveaways.json")
+BACKUP_FILES = (XP_FILE, WARN_FILE, CASE_FILE, LOCK_FILE, TRIVIA_FILE, "giveaways.json")
 
 
 @tasks.loop(time=datetime.time(hour=0, tzinfo=datetime.timezone.utc))
