@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import html
+import hashlib
 import io
 import json
 import logging
@@ -39,16 +40,20 @@ VERIFY_CHANNEL = "verify"        # name of your verify channel (for the welcome 
 AUTO_ROLE = "Member"             # role given after verifying
 STAFF_ROLE = "Staff Team 🎖️"     # role that can see tickets
 TICKET_CATEGORY = "🎫 SUPPORT"   # category tickets go in
+TICKET_CATEGORY_ID = 1575504595063677078  # support category ID
 LOG_CHANNEL = "logs"             # where moderation, ticket, and message logs are sent
 BOT_BACKUP_CHANNEL = "bot-backup"  # private channel for bot data backups
 NO_XP_CHANNELS = ["bot-commands"]  # channels that give no XP (tickets are skipped too)
+BOT_COMMANDS_CHANNEL_ID = 1575494378498302068
+SUGGEST_CHANNEL_ID = 1575494378498302069
+BUG_CHANNEL_ID = 1575497699539554465
 MIN_XP_LENGTH = 5                # messages shorter than this give no XP
 SCAM_FILTER = True               # auto-delete fake Roblox/Discord phishing links
 
 # Optional: paste IDs here (right-click > Copy ID, needs Developer Mode on).
 # With an ID set, renaming the role/channel won't break anything. 0 = use the name above.
-AUTO_ROLE_ID = 0
-STAFF_ROLE_ID = 0
+AUTO_ROLE_ID = 1575836061626798172  # Member role ID
+STAFF_ROLE_ID = 1575837257758146601  # Staff Team role ID
 WELCOME_CHANNEL_ID = 1575831774221697024
 VERIFY_CHANNEL_ID = 1575836219525431386
 LOG_CHANNEL_ID = 1575501381702520832
@@ -104,25 +109,35 @@ def _read_dict(path):
 
 
 def load_json(path):
-    """Read a data file. If it's broken, use the .bak copy and keep the broken file for an admin to look at."""
+    """Load a JSON object; recover from .bak if the main file is missing or invalid."""
     try:
         return _read_dict(path)
     except FileNotFoundError:
-        return {}
+        problem = path + " is missing"
+        main_exists = False
     except (OSError, ValueError) as e:  # JSONDecodeError is a ValueError
         problem = path + " is unreadable (" + str(e)[:120] + ")"
+        main_exists = os.path.exists(path)
+
+    # Preserve a corrupt main file before writing the recovered copy. Doing this
+    # first prevents save_json() from copying the corrupt file over the good .bak.
+    if main_exists:
+        broken = path + ".corrupt-" + str(int(time.time()))
+        try:
+            os.replace(path, broken)
+            problem += ". Broken file kept as " + broken
+        except OSError as e:
+            problem += "; couldn't preserve the broken file: " + str(e)[:100]
+
     try:
         data = _read_dict(path + ".bak")
         problem += ", restored from the backup copy"
+        if not save_json(path, data):
+            problem += ", but couldn't recreate the main file"
     except (OSError, ValueError):
         data = {}
         problem += ", and there's no good backup, so it starts empty"
-    broken = path + ".corrupt-" + str(int(time.time()))
-    try:
-        os.replace(path, broken)  # keep it, so it never gets overwritten
-        problem += ". Broken file kept as " + broken
-    except OSError:
-        pass
+
     print("WARNING:", problem)
     data_problems.append(problem)
     return data
@@ -263,6 +278,7 @@ class SafeModal(discord.ui.Modal):
 # ---------- SLASH COMMAND SYNC ----------
 slash_commands = []  # saved copy of the / commands, so new servers get them too
 synced_guilds = set()
+ticket_audited_guilds = set()
 
 
 async def sync_guild(guild):
@@ -281,6 +297,12 @@ async def on_ready():
         for guild in bot.guilds:
             await log(guild, "⚠️ Data file problem", problem, RED)
     for guild in bot.guilds:
+        if guild.id not in ticket_audited_guilds:
+            try:
+                await audit_ticket_channels(guild)
+                ticket_audited_guilds.add(guild.id)
+            except Exception as e:
+                print("WARNING: ticket startup audit failed for", guild.name, "-", repr(e))
         if guild.id not in synced_guilds:
             try:
                 await sync_guild(guild)
@@ -1439,6 +1461,8 @@ async def rolespanel(ctx):
 # ---------- TICKETS ----------
 opening_tickets = set()  # (guild_id, user_id) whose ticket is being made right now (stops double clicks)
 closing_tickets = set()  # channel IDs currently being closed
+TICKET_DELIVERIES_FILE = "ticket_transcript_deliveries.json"
+ticket_transcript_deliveries = load_json(TICKET_DELIVERIES_FILE)  # channel IDs whose transcript was already posted
 
 TICKET_TYPES = {
     "bug": ("🐛 Bug Report", "Report a bug or glitch"),
@@ -1453,25 +1477,67 @@ def _digits(text):
     return int(text) if text.isascii() and text.isdigit() else None
 
 
+def ticket_category(guild):
+    """Return the support category, preferring a stable ID over its display name.
+
+    If the name was changed and no ID is configured, infer the category only when
+    all recognisable existing tickets point to the same category. Otherwise fail
+    safely instead of creating a replacement category.
+    """
+    if TICKET_CATEGORY_ID:
+        return discord.utils.get(guild.categories, id=TICKET_CATEGORY_ID)
+    category = discord.utils.get(guild.categories, name=TICKET_CATEGORY)
+    if category is not None:
+        return category
+    existing_categories = {
+        channel.category_id for channel in guild.text_channels
+        if ticket_owner(channel) is not None and channel.category_id is not None
+    }
+    if len(existing_categories) == 1:
+        return discord.utils.get(guild.categories, id=next(iter(existing_categories)))
+    return None
+
+
 def ticket_owner(channel):
-    """The ticket creator's ID, or None if this isn't one of the bot's ticket channels.
-    A ticket must: be a text channel, sit in the ticket category, be named ticket-<user id>,
-    and (if its topic has "ID: ...") the topic ID must match the name."""
-    if not isinstance(channel, discord.TextChannel):
-        return None
-    if channel.category is None or channel.category.name != TICKET_CATEGORY:
-        return None
-    if not channel.name.startswith("ticket-"):
+    """Return the creator ID for a recognisable bot ticket, independent of category name.
+
+    Tickets are identified by their ticket-<ID> channel name and matching ID in the
+    topic. This means renaming or moving the support category does not make existing
+    tickets invisible to duplicate prevention, /add, /remove, or XP exclusion.
+    """
+    if not isinstance(channel, discord.TextChannel) or not channel.name.startswith("ticket-"):
         return None
     name_id = _digits(channel.name[7:])
     if name_id is None:
         return None
     topic = channel.topic or ""
-    if "ID: " in topic:
-        topic_id = _digits(topic.rsplit("ID: ", 1)[1])
-        if topic_id is not None and topic_id != name_id:
-            return None  # name and topic disagree: don't trust it
-    return name_id
+    match = re.search(r"(?:^|\|\s)ID:\s*(\d+)(?:$|\s)", topic)
+    if not match:
+        return None
+    topic_id = _digits(match.group(1))
+    return name_id if topic_id == name_id else None
+
+
+async def audit_ticket_channels(guild):
+    """Report ticket-like channels needing staff attention; never edits/deletes them."""
+    category = ticket_category(guild)
+    problems = []
+    if category is None:
+        configured = ("ID " + str(TICKET_CATEGORY_ID)) if TICKET_CATEGORY_ID else repr(TICKET_CATEGORY)
+        problems.append("Configured support category was not found (" + configured + "). New tickets will be disabled until it is fixed.")
+    for channel in guild.text_channels:
+        looks_like_ticket = channel.name.startswith("ticket-")
+        owner_id = ticket_owner(channel)
+        if looks_like_ticket and owner_id is None:
+            problems.append(channel.mention + " looks like a ticket but its name/topic owner IDs are missing or inconsistent.")
+        elif owner_id is not None and category is not None and channel.category_id != category.id:
+            problems.append(channel.mention + " is a valid ticket for <@" + str(owner_id) + "> but is outside the configured support category.")
+    if problems:
+        summary = "Startup ticket audit found " + str(len(problems)) + " item(s):\n" + "\n".join("• " + item for item in problems[:15])
+        if len(problems) > 15:
+            summary += "\n• ...and " + str(len(problems) - 15) + " more."
+        print("TICKET AUDIT |", guild.name, "|", summary)
+        await log(guild, "⚠️ Ticket startup audit", summary, GOLD)
 
 
 def find_existing_ticket(guild, user_id):
@@ -1638,11 +1704,38 @@ class ConfirmCloseView(SafeView):
                 return
             backup_transcript(name, data)
             # 2) deliver the bounded transcript; only delete the ticket if the log upload worked
-            note = "#" + name + " closed by " + interaction.user.mention
+            marker = "Ticket ID: " + str(interaction.channel.id)
+            note = "#" + name + " closed by " + interaction.user.mention + "\n" + marker
             if truncated:
                 note += "\n⚠️ Transcript was trimmed to fit the upload limit; the newest messages were retained."
-            file = discord.File(io.BytesIO(data), filename="transcript-" + name + ".txt")
-            delivered = await log(interaction.guild, "🔒 Ticket closed", note, file=file)
+            # If transcript upload succeeded but channel deletion failed last time,
+            # don't upload the same transcript again on the next close attempt.
+            log_channel = find_channel(interaction.guild, LOG_CHANNEL_ID, LOG_CHANNEL)
+            channel_key = str(interaction.channel.id)
+            already_delivered = channel_key in ticket_transcript_deliveries
+            if not already_delivered and log_channel is not None:
+                # Fallback if the process stopped between Discord upload and local state save.
+                try:
+                    async for previous in log_channel.history(limit=200):
+                        if previous.author == bot.user and any(
+                            embed.title == "🔒 Ticket closed" and marker in (embed.description or "")
+                            for embed in previous.embeds
+                        ):
+                            already_delivered = True
+                            ticket_transcript_deliveries[channel_key] = int(time.time())
+                            save_json(TICKET_DELIVERIES_FILE, ticket_transcript_deliveries)
+                            break
+                except discord.HTTPException:
+                    pass
+            if already_delivered:
+                delivered = True
+            else:
+                file = discord.File(io.BytesIO(data), filename="transcript-" + name + ".txt")
+                delivered = await log(interaction.guild, "🔒 Ticket closed", note, file=file)
+                if delivered:
+                    ticket_transcript_deliveries[channel_key] = int(time.time())
+                    if not save_json(TICKET_DELIVERIES_FILE, ticket_transcript_deliveries):
+                        print("WARNING: transcript delivery succeeded but its local deduplication marker could not be saved for", channel_key)
             if not delivered:
                 await keep_open("❌ Ticket kept open", "I couldn't post the transcript in the log channel (it's missing, or I can't send "
                                 "files there), so I didn't delete this ticket. Ask an admin to fix the log channel, then close again.")
@@ -1741,9 +1834,11 @@ async def create_ticket(interaction, guild, user, category_key, roblox_user, det
         guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True),
     }
     try:
-        category = discord.utils.get(guild.categories, name=TICKET_CATEGORY)
+        category = ticket_category(guild)
         if category is None:
-            category = await guild.create_category(TICKET_CATEGORY)
+            configured = ("ID " + str(TICKET_CATEGORY_ID)) if TICKET_CATEGORY_ID else "**" + TICKET_CATEGORY + "**"
+            await fail("❌ Support category not found", "I couldn't find the configured support category " + configured + ". I did not create a new category. Ask an admin to restore the category or update TICKET_CATEGORY_ID.")
+            return
         topic = (label + " | Ticket for " + str(user) + " | ID: " + str(user.id))[:1024]
         channel = await guild.create_text_channel(name, category=category, overwrites=perms, topic=topic)
     except discord.Forbidden:
@@ -2040,8 +2135,8 @@ class ServerInfoView(SafeView):
 
 def build_serverinfo_embed(guild):
     verify_ch = find_channel(guild, VERIFY_CHANNEL_ID, VERIFY_CHANNEL)
-    suggest_ch = discord.utils.get(guild.text_channels, name=SUGGEST_CHANNEL)
-    bug_ch = discord.utils.get(guild.text_channels, name=BUG_CHANNEL)
+    suggest_ch = find_channel(guild, SUGGEST_CHANNEL_ID, SUGGEST_CHANNEL)
+    bug_ch = find_channel(guild, BUG_CHANNEL_ID, BUG_CHANNEL)
 
     desc = (
         LINE + "\n**WELCOME TO " + guild.name.upper() + "!**\n"
@@ -2356,7 +2451,12 @@ async def on_message(message):
     parent_name = message.channel.parent.name if isinstance(message.channel, discord.Thread) and message.channel.parent else ""
     in_ticket = ticket_owner(message.channel) is not None or (
         isinstance(message.channel, discord.Thread) and ticket_owner(message.channel.parent) is not None)
-    in_no_xp = message.channel.name in NO_XP_CHANNELS or parent_name in NO_XP_CHANNELS
+    in_no_xp = (
+        message.channel.name in NO_XP_CHANNELS or parent_name in NO_XP_CHANNELS
+        or message.channel.id == BOT_COMMANDS_CHANNEL_ID
+        or (isinstance(message.channel, discord.Thread) and message.channel.parent
+            and message.channel.parent.id == BOT_COMMANDS_CHANNEL_ID)
+    )
 
     data = levels.get(str(message.guild.id), {}).get(str(message.author.id), {})
     now = time.time()
@@ -2855,44 +2955,202 @@ async def update_member_count():
         logging.exception("update_member_count failed")
 
 
-# ---------- DAILY BACKUP ----------
-BACKUP_FILES = (XP_FILE, WARN_FILE, CASE_FILE, LOCK_FILE, TRIVIA_FILE, "giveaways.json")
+# ---------- DAILY BACKUP / RESTORE ----------
+BACKUP_FILES = (XP_FILE, WARN_FILE, CASE_FILE, LOCK_FILE, TRIVIA_FILE, "giveaways.json", "bug_cooldowns.json", TICKET_DELIVERIES_FILE)
+BACKUP_MANIFEST = "backup_manifest.json"
+
+
+def backup_channel_for_bot():
+    # Use the configured backup channel, not a guild-count assumption. This bot is
+    # intended for one server, but an accidental second guild must not disable backups.
+    for guild in bot.guilds:
+        channel = find_channel(guild, BOT_BACKUP_CHANNEL_ID, BOT_BACKUP_CHANNEL)
+        if channel is not None:
+            return channel
+    return None
+
+
+async def create_backup(channel, *, manual=False):
+    payloads = []
+    entries = []
+    warnings = []
+    if not save_levels():
+        warnings.append("levels.json could not be flushed from memory before backup")
+    if not save_json(BUG_COOLDOWN_FILE, bug_last):
+        warnings.append("bug_cooldowns.json could not be flushed from memory before backup")
+    for name in BACKUP_FILES:
+        try:
+            with open(name, "rb") as f:
+                data = f.read()
+            # Validate JSON before calling it a restorable backup.
+            parsed = json.loads(data.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("not a JSON object")
+            status = "included"
+        except FileNotFoundError:
+            data = b"{}"
+            status = "created_empty_default"
+            warnings.append(name + " was missing; an empty default was backed up")
+        except (OSError, UnicodeError, ValueError) as e:
+            warnings.append(name + " could not be backed up: " + str(e)[:120])
+            continue
+        entries.append({"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "status": status})
+        payloads.append(discord.File(io.BytesIO(data), filename=name))
+
+    manifest_data = {
+        "format": 1,
+        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "server_id": str(channel.guild.id),
+        "manual": bool(manual),
+        "files": entries,
+        "warnings": warnings,
+    }
+    manifest_bytes = json.dumps(manifest_data, ensure_ascii=False, indent=2).encode("utf-8")
+    payloads.append(discord.File(io.BytesIO(manifest_bytes), filename=BACKUP_MANIFEST))
+    if not entries:
+        print("WARNING: backup contained no usable data files")
+        return False
+    description = (
+        "Created <t:" + str(int(time.time())) + ":f>. "
+        + str(len(entries)) + "/" + str(len(BACKUP_FILES)) + " data files included. "
+        + ("Warnings: " + str(len(warnings)) + ". See manifest." if warnings else "All expected files verified.")
+        + " Keep this message; `/backup-restore` can restore it."
+    )
+    try:
+        await channel.send(embed=make_embed("💾 " + ("Manual backup" if manual else "Daily backup"), description, BLUE), files=payloads)
+        print("Backup uploaded:", len(entries), "of", len(BACKUP_FILES), "files; warnings:", warnings)
+        return not warnings
+    except (discord.HTTPException, OSError) as e:
+        print("WARNING: backup upload failed -", repr(e))
+        return False
 
 
 @tasks.loop(time=datetime.time(hour=0, tzinfo=datetime.timezone.utc))
 async def daily_backup():
     try:
-        save_levels()  # chat XP is batched; write the latest first
-        # shortcut: files hold every server's data, so backups only run while the bot is in one server
-        if len(bot.guilds) != 1:
-            print("WARNING: daily backup skipped, bot is in", len(bot.guilds), "servers")
+        channel = backup_channel_for_bot()
+        if channel is None:
+            print("WARNING: daily backup channel not found in the configured server")
             return
-        files = []
-        for p in BACKUP_FILES:
-            try:
-                with open(p, "rb") as f:
-                    files.append(discord.File(io.BytesIO(f.read()), filename=p))
-            except FileNotFoundError:
-                pass
-            except OSError as e:
-                print("WARNING: couldn't read", p, "for backup -", repr(e))
-        if files:
-            guild = bot.guilds[0]
-            backup_channel = find_channel(guild, BOT_BACKUP_CHANNEL_ID, BOT_BACKUP_CHANNEL)
-            if backup_channel is None:
-                print("WARNING: daily backup channel not found")
-                return
-            try:
-                embed = make_embed(
-                    "💾 Daily backup",
-                    "Data files as of <t:" + str(int(time.time())) + ":f>. Keep these files safe in case the bot host loses its data.",
-                    BLUE,
-                )
-                await backup_channel.send(embed=embed, files=files)
-            except discord.HTTPException as e:
-                print("WARNING: daily backup couldn't be posted -", repr(e))
-    except Exception:  # an error would stop tasks.loop for good
+        await create_backup(channel)
+    except Exception:
         logging.exception("daily_backup failed")
+
+
+@bot.hybrid_command(name="backup", description="Create an immediate backup of bot data (bot owner only)")
+@commands.guild_only()
+@commands.is_owner()
+async def backup_command(ctx):
+    channel = backup_channel_for_bot()
+    if channel is None:
+        await reply(ctx, make_embed("❌ Backup channel missing", "The configured bot-backup channel could not be found.", RED), private=True)
+        return
+    ok = await create_backup(channel, manual=True)
+    msg = "Backup uploaded and verified." if ok else "Backup uploaded with warnings, or the upload failed. Check the bot logs and manifest."
+    await reply(ctx, make_embed("💾 Backup result", msg, GREEN if ok else GOLD), private=True)
+
+
+@bot.hybrid_command(name="backup-restore", description="Restore bot data from the latest valid backup (bot owner only)")
+@commands.guild_only()
+@commands.is_owner()
+async def backup_restore(ctx, confirm: bool = False):
+    if not confirm:
+        await reply(ctx, make_embed(
+            "⚠️ Confirm data restore",
+            "This replaces the bot's local JSON data with the latest complete backup. "
+            "It first preserves current files as `.pre-restore-*`. Run `/backup-restore confirm:true` only if you intend to proceed. "
+            "Restart the bot immediately after a successful restore so in-memory data reloads.", GOLD), private=True)
+        return
+    channel = backup_channel_for_bot()
+    if channel is None:
+        await reply(ctx, make_embed("❌ Backup channel missing", "The configured backup channel could not be found.", RED), private=True)
+        return
+
+    selected = None
+    async for message in channel.history(limit=100):
+        manifest_attachment = next((a for a in message.attachments if a.filename == BACKUP_MANIFEST), None)
+        if manifest_attachment:
+            try:
+                manifest = json.loads((await manifest_attachment.read()).decode("utf-8"))
+                names = {item.get("name") for item in manifest.get("files", []) if isinstance(item, dict)}
+                if (manifest.get("format") == 1 and str(manifest.get("server_id")) == str(channel.guild.id)
+                        and names == set(BACKUP_FILES)):
+                    selected = (message, manifest)
+                    break
+            except (ValueError, UnicodeError, discord.HTTPException):
+                continue
+    if selected is None:
+        await reply(ctx, make_embed("❌ No usable backup", "I couldn't find a valid backup manifest in the backup channel's latest 100 messages.", RED), private=True)
+        return
+
+    message, manifest = selected
+    attachments = {a.filename: a for a in message.attachments}
+    staged = {}
+    expected = {item.get("name"): item for item in manifest.get("files", []) if isinstance(item, dict)}
+    if set(expected) != set(BACKUP_FILES):
+        await reply(ctx, make_embed("❌ Incomplete backup", "The selected backup does not contain the complete expected file set. Nothing was changed.", RED), private=True)
+        return
+    try:
+        for name, item in expected.items():
+            attachment = attachments.get(name)
+            if attachment is None:
+                raise ValueError("Missing attachment: " + name)
+            data = await attachment.read()
+            if len(data) != item.get("size") or hashlib.sha256(data).hexdigest() != item.get("sha256"):
+                raise ValueError("Verification failed for " + name)
+            parsed = json.loads(data.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError(name + " is not a JSON object")
+            staged[name] = data
+    except (ValueError, UnicodeError, discord.HTTPException) as e:
+        await reply(ctx, make_embed("❌ Backup verification failed", str(e)[:500] + ". Nothing was changed.", RED), private=True)
+        return
+
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    written = []
+    existed_before = {name: os.path.exists(name) for name in BACKUP_FILES}
+    staged_paths = {}
+    try:
+        # Stage every restored file first, then preserve current data before swapping.
+        for name, data in staged.items():
+            folder = os.path.dirname(os.path.abspath(name))
+            fd, temp_path = tempfile.mkstemp(prefix=name + ".restore-", suffix=".tmp", dir=folder)
+            staged_paths[name] = temp_path
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        for name in BACKUP_FILES:
+            if existed_before[name]:
+                shutil.copy2(name, name + ".pre-restore-" + stamp)
+        for name in BACKUP_FILES:
+            os.replace(staged_paths[name], name)
+            written.append(name)
+    except OSError as e:
+        logging.exception("backup restore failed; rolling back files already replaced")
+        for name in reversed(written):
+            try:
+                previous = name + ".pre-restore-" + stamp
+                if existed_before[name] and os.path.exists(previous):
+                    shutil.copy2(previous, name)
+                elif not existed_before[name] and os.path.exists(name):
+                    os.remove(name)
+            except OSError:
+                logging.exception("could not roll back restored file %s", name)
+        for temp_path in staged_paths.values():
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+        await reply(ctx, make_embed("❌ Restore failed", "A file write failed: " + str(e)[:300] + ". I attempted to roll back any files already replaced; check the bot host before restarting.", RED), private=True)
+        return
+
+    await reply(ctx, make_embed(
+        "✅ Restore completed",
+        "Restored " + str(len(written)) + " data files from backup <t:" + str(int(message.created_at.timestamp())) + ":R>. "
+        "Current files were preserved as `.pre-restore-" + stamp + "`. **Restart the bot now** so all restored data is loaded into memory.", GREEN), private=True)
+
 
 
 @update_member_count.before_loop
@@ -2909,7 +3167,7 @@ SUGGEST_CHANNEL = "💡・suggestions"
 @commands.guild_only()
 @commands.cooldown(1, 300, commands.BucketType.user)
 async def suggest(ctx, *, idea: str):
-    channel = discord.utils.get(ctx.guild.text_channels, name=SUGGEST_CHANNEL)
+    channel = find_channel(ctx.guild, SUGGEST_CHANNEL_ID, SUGGEST_CHANNEL)
     if channel is None:
         ctx.command.reset_cooldown(ctx)
         await reply(ctx, make_embed("❌ No suggestions channel", "Ask an admin to make a #" + SUGGEST_CHANNEL + " channel.", RED), private=True)
@@ -2965,7 +3223,7 @@ class BugModal(SafeModal, title="🐛 Report a bug"):
         if not self.what.value.strip():
             await tell(interaction, "Describe what happened.")
             return
-        channel = discord.utils.get(interaction.guild.text_channels, name=BUG_CHANNEL)
+        channel = find_channel(interaction.guild, BUG_CHANNEL_ID, BUG_CHANNEL)
         if channel is None:
             await tell(interaction, "There's no #" + BUG_CHANNEL + " channel. Tell an admin.")
             return
