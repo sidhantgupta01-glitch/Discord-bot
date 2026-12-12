@@ -54,6 +54,18 @@ SCAM_FILTER = True               # auto-delete fake Roblox/Discord phishing link
 # With an ID set, renaming the role/channel won't break anything. 0 = use the name above.
 AUTO_ROLE_ID = 1575836061626798172  # Member role ID
 STAFF_ROLE_ID = 1575837257758146601  # Staff Team role ID
+ANNOUNCEMENTS_ROLE_ID = 1579491896852611093
+UPDATES_ROLE_ID = 1579491915488043058
+EVENTS_ROLE_ID = 1579491935394201710
+GIVEAWAYS_ROLE_ID = 1581182844749873224
+LEVEL_ROLE_IDS = {
+    5: 1579491747506163873,    # Rookie
+    10: 1579491771463893094,   # Sidekick
+    25: 1579491796415807528,   # Hero
+    50: 1579491821610868887,   # Legend
+    75: 1579491846714036376,   # Mythic
+    100: 1579491871863087114,  # Immortal
+}
 WELCOME_CHANNEL_ID = 1575831774221697024
 VERIFY_CHANNEL_ID = 1575836219525431386
 LOG_CHANNEL_ID = 1575501381702520832
@@ -1302,10 +1314,10 @@ async def verifypanel(ctx):
 
 # ---------- PING ROLES ----------
 PING_ROLES = {
-    "pingrole:ann": "Announcements 📢",
-    "pingrole:upd": "Updates 🛠️",
-    "pingrole:evt": "Events 🎉",
-    "pingrole:gaw": "Giveaways 🎉",
+    "pingrole:ann": (ANNOUNCEMENTS_ROLE_ID, "Announcements 📢"),
+    "pingrole:upd": (UPDATES_ROLE_ID, "Updates 🛠️"),
+    "pingrole:evt": (EVENTS_ROLE_ID, "Events 🎉"),
+    "pingrole:gaw": (GIVEAWAYS_ROLE_ID, "Giveaways 🎉"),
 }
 
 
@@ -1383,7 +1395,7 @@ class LeaveRoleView(SafeView):
 class PingRolesView(SafeView):
     def __init__(self):
         super().__init__(timeout=None)
-        for cid, name in PING_ROLES.items():
+        for cid, (_role_id, name) in PING_ROLES.items():
             button = discord.ui.Button(
                 label=name,
                 style=discord.ButtonStyle.blurple,
@@ -1393,8 +1405,8 @@ class PingRolesView(SafeView):
             self.add_item(button)
 
     async def toggle(self, interaction):
-        name = PING_ROLES[interaction.data["custom_id"]]
-        role = discord.utils.get(interaction.guild.roles, name=name)
+        role_id, name = PING_ROLES[interaction.data["custom_id"]]
+        role = find_role(interaction.guild, role_id, name)
 
         if role is None:
             await tell(interaction, "The " + name + " role doesn't exist. Tell an admin.")
@@ -2365,10 +2377,14 @@ async def give_level_role(member, level):
         current_level = current.get("level", 0) if isinstance(current, dict) else 0
         effective_level = max(level, current_level) if isinstance(current_level, int) and not isinstance(current_level, bool) else level
         name = level_role_name(effective_level)
-        role = name and discord.utils.get(member.guild.roles, name=name)
+        reached_level = max((lvl for lvl in LEVEL_ROLES if lvl <= effective_level), default=None)
+        role_id = LEVEL_ROLE_IDS.get(reached_level, 0) if reached_level is not None else 0
+        role = find_role(member.guild, role_id, name) if name else None
         if not role:
+            print("WARNING: level role not found:", name, "- check its configured ID/name")
             return
-        old = [r for r in member.roles if r.name in LEVEL_ROLES.values() and r != role]
+        level_role_ids = set(LEVEL_ROLE_IDS.values())
+        old = [r for r in member.roles if (r.id in level_role_ids or r.name in LEVEL_ROLES.values()) and r != role]
         try:
             if role not in member.roles:
                 await member.add_roles(role, reason="Level " + str(effective_level))
@@ -2928,7 +2944,9 @@ async def log_edit(before, after):
 
 
 # ---------- MEMBER LEAVE / COUNT ----------
-MEMBER_COUNT_PREFIX = "📈・Members: "  # a voice channel whose name starts with this gets the live count
+MEMBER_COUNT_PREFIX = "📈・Members: "  # displayed name for the live count channel
+MEMBER_COUNT_CHANNEL_ID = 1579890599799033866  # dedicated member-count voice channel
+member_count_blocked_guilds = set()  # avoid repeating a known Missing Access warning every 10 minutes
 
 
 @bot.event
@@ -2944,11 +2962,27 @@ async def on_member_remove(member):
 async def update_member_count():
     try:
         for guild in bot.guilds:
-            channel = next((c for c in guild.voice_channels if c.name.startswith(MEMBER_COUNT_PREFIX)), None)
+            if guild.id in member_count_blocked_guilds:
+                continue
+            channel = guild.get_channel(MEMBER_COUNT_CHANNEL_ID) if MEMBER_COUNT_CHANNEL_ID else None
+            if channel is None:
+                # Do not accidentally rename another channel if the configured ID is wrong.
+                continue
+            if not isinstance(channel, discord.VoiceChannel):
+                print("WARNING: configured member-count channel", MEMBER_COUNT_CHANNEL_ID, "is not a voice channel; skipping rename.")
+                member_count_blocked_guilds.add(guild.id)
+                continue
             name = MEMBER_COUNT_PREFIX + str(guild.member_count)
             if channel and channel.name != name:
                 try:
                     await channel.edit(name=name, reason="Member count")
+                except discord.Forbidden as e:
+                    # 50001 means the bot cannot access this channel; retrying every
+                    # loop only floods logs. Fix channel visibility/access, then restart.
+                    member_count_blocked_guilds.add(guild.id)
+                    print("WARNING: member-count updates paused for guild", guild.id,
+                          "because the bot has no access to channel", channel.id,
+                          "(Discord 50001). Check the channel ID and the bot's View Channel / Manage Channels permissions, then restart the bot.")
                 except discord.HTTPException as e:
                     print("WARNING: couldn't rename the member count channel -", repr(e))
     except Exception:  # an error would stop tasks.loop for good
@@ -3522,7 +3556,7 @@ async def giveaway(ctx, minutes: int, winners: int, *, prize: str):
     prize = discord.utils.escape_markdown(prize[:200])
     end = int(time.time()) + minutes * 60
     g = {"guild": ctx.guild.id, "channel": ctx.channel.id, "prize": prize, "winners": winners, "end": end, "host": ctx.author.id, "entrants": []}
-    giveaway_role = discord.utils.get(ctx.guild.roles, name="Giveaways 🎉")
+    giveaway_role = find_role(ctx.guild, GIVEAWAYS_ROLE_ID, "Giveaways 🎉")
     ping_content = giveaway_role.mention if giveaway_role else None
     try:
         msg = await ctx.channel.send(
