@@ -1023,7 +1023,7 @@ class PingRolesView(SafeView):
             view = LeaveRoleView(role)
             await interaction.response.send_message(
                 embed=make_embed(
-                    "Remove this role?",
+                    "⚠️ Remove this role?",
                     "Are you sure you want to remove **" + name + "**?\n\n"
                     "You will no longer receive notifications for this role.",
                     GOLD
@@ -1057,8 +1057,12 @@ async def rolespanel(ctx):
     if ctx.interaction:
         await ctx.defer(ephemeral=True)
     embed = make_embed(
-        "🔔 Notification Roles",
-        "Click a button below to toggle notification pings for announcements, updates, events, or giveaways.",
+        "🔔 Ping roles",
+        "Click a button to get or remove pings.\n\n"
+        "📢 **Announcements** — big news\n"
+        "🛠️ **Updates** — game updates\n"
+        "🎉 **Events** — events and event announcements\n"
+        "🎁 **Giveaways** — giveaway announcements",
         BLUE,
     )
     await remove_old_panel(ctx.channel, embed.title)
@@ -1125,11 +1129,14 @@ NO_CLOSE = "Only the ticket creator, Staff or an admin can close this."
 
 TRANSCRIPT_DIR = "transcripts"  # local backup copy of every transcript
 TRANSCRIPT_DAYS = 30  # local copies older than this are deleted (the log channel keeps the real one)
-MAX_TRANSCRIPT_BYTES = 8_500_000  # stay safely under Discord's attachment limit even with embed overhead
+
+
+MAX_TRANSCRIPT_BYTES = 8_500_000  # conservative upload ceiling, below Discord's usual 10 MB base limit
 
 
 async def build_transcript(channel, closed_by):
-    """Text of the whole ticket (every message, oldest first). Returns (bytes, complete?, truncated?)."""
+    """Build a bounded transcript, retaining the newest messages if it must be trimmed.
+    Returns (bytes, history_complete, was_truncated)."""
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     header_lines = [
         "Ticket Transcript: #" + channel.name,
@@ -1138,42 +1145,74 @@ async def build_transcript(channel, closed_by):
         "Closed at: " + now,
         "-" * 50,
     ]
-    footer_note = "\n[NOTE: Transcript exceeded size limit; earlier messages were trimmed to fit upload limits.]\n"
-    lines = list(header_lines)
-    current_bytes = len(("\n".join(lines) + "\n").encode("utf-8"))
+    header = "\\n".join(header_lines) + "\\n"
+    footer_reserve = 1500  # room for trim/history warnings and the final message count
+    body_limit = max(1024, MAX_TRANSCRIPT_BYTES - len(header.encode("utf-8")) - footer_reserve)
+    entries = []
+    body_bytes = 0
     complete = True
     truncated = False
     count = 0
+
     try:
-        async for msg in channel.history(limit=None, oldest_first=True):  # no cap: discord.py pages through it
+        async for msg in channel.history(limit=None, oldest_first=True):
             count += 1
             ts = msg.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
-            text = msg.content or ""
-            if msg.embeds and not text:
+            message_text = msg.content or ""
+            if msg.embeds and not message_text:
                 titles = [e.title for e in msg.embeds if e.title]
                 if titles:
-                    text = "[Embed: " + ", ".join(titles) + "]"
+                    message_text = "[Embed: " + ", ".join(titles) + "]"
             if msg.attachments:
-                att = ", ".join(a.url for a in msg.attachments)
-                text = (text + " " if text else "") + "[Attachments: " + att + "]"
-            entry = "[" + ts + "] " + str(msg.author) + " (" + str(msg.author.id) + "): " + (text or "[empty]")
-            entry_bytes = len((entry + "\n").encode("utf-8"))
-            if current_bytes + entry_bytes + len(footer_note.encode("utf-8")) + 256 > MAX_TRANSCRIPT_BYTES:
+                attachment_text = ", ".join(a.url for a in msg.attachments)
+                message_text = (message_text + " " if message_text else "") + "[Attachments: " + attachment_text + "]"
+
+            entry = "[" + ts + "] " + str(msg.author) + " (" + str(msg.author.id) + "): " + (message_text or "[empty]")
+            entry_bytes = (entry + "\\n").encode("utf-8")
+            if len(entry_bytes) > body_limit:
+                marker = " …[message text shortened to fit transcript]..."
+                allowance = max(0, body_limit - len((marker + "\\n").encode("utf-8")))
+                shortened = entry_bytes[:allowance].decode("utf-8", errors="ignore")
+                entry = shortened + marker
+                entry_bytes = (entry + "\\n").encode("utf-8")
                 truncated = True
-                keep_from = len(header_lines)
-                while len(lines) > keep_from and current_bytes + entry_bytes + len(footer_note.encode("utf-8")) + 256 > MAX_TRANSCRIPT_BYTES:
-                    removed = lines.pop(keep_from)
-                    current_bytes -= len((removed + "\n").encode("utf-8"))
-            lines.append(entry)
-            current_bytes += entry_bytes
+
+            while entries and body_bytes + len(entry_bytes) > body_limit:
+                removed = entries.pop(0)
+                body_bytes -= len((removed + "\\n").encode("utf-8"))
+                truncated = True
+
+            if body_bytes + len(entry_bytes) <= body_limit:
+                entries.append(entry)
+                body_bytes += len(entry_bytes)
+            else:
+                truncated = True
+
     except discord.HTTPException as e:
         complete = False
-        lines.append("[WARNING: INCOMPLETE TRANSCRIPT. Reading history failed after " + str(count) + " messages: " + repr(e) + "]")
-    lines.append("-" * 50)
-    lines.append(str(count) + " message(s)" + ("" if complete else " (INCOMPLETE)") + (" (TRIMMED)" if truncated else ""))
+        warning = "[WARNING: INCOMPLETE TRANSCRIPT. Reading history failed after " + str(count) + " messages: " + repr(e) + "]"
+    else:
+        warning = None
+
+    footer_lines = []
     if truncated:
-        lines.insert(len(header_lines), footer_note.strip())
-    return ("\n".join(lines) + "\n").encode("utf-8"), complete, truncated
+        footer_lines.append("[NOTE: Transcript exceeded the upload size limit. Older messages and/or oversized message text were shortened.]")
+    if warning:
+        footer_lines.append(warning)
+    footer_lines.extend(["-" * 50, str(count) + " message(s)" + ("" if complete else " (INCOMPLETE)") + (" (TRIMMED)" if truncated else "")])
+
+    data = (header + ("\\n".join(footer_lines[:1]) + "\\n" if footer_lines and truncated else "")
+            + "\\n".join(entries) + ("\\n" if entries else "")
+            + ("\\n".join(footer_lines[1:] if truncated else footer_lines) + "\\n"))
+    encoded = data.encode("utf-8")
+    # Final guard for unusual long metadata/warnings; preserve the header and newest tail.
+    if len(encoded) > MAX_TRANSCRIPT_BYTES:
+        truncated = True
+        prefix = header.encode("utf-8") + b"[Transcript shortened to remain within upload limit.]\\n"
+        room = max(0, MAX_TRANSCRIPT_BYTES - len(prefix))
+        suffix = encoded[-room:].decode("utf-8", errors="ignore").encode("utf-8") if room else b""
+        encoded = prefix + suffix
+    return encoded, complete, truncated
 
 
 def backup_transcript(name, data):
@@ -1236,22 +1275,16 @@ class ConfirmCloseView(SafeView):
                 await keep_open("❌ Ticket kept open", "I couldn't read the full message history, so I didn't delete anything. "
                                 "Check I have **Read Message History** here, then try closing again.")
                 return
-            saved_path = backup_transcript(name, data)
-            # 2) deliver it to the log channel; if oversized or upload fails, still allow closing after local backup
+            backup_transcript(name, data)
+            # 2) deliver the bounded transcript; only delete the ticket if the log upload worked
             note = "#" + name + " closed by " + interaction.user.mention
             if truncated:
-                note += "\n⚠️ Transcript was large and trimmed to fit upload limits (full backup saved on host if enabled)."
-            if len(data) <= MAX_TRANSCRIPT_BYTES:
-                file = discord.File(io.BytesIO(data), filename="transcript-" + name + ".txt")
-                delivered = await log(interaction.guild, "🔒 Ticket closed", note, file=file)
-            else:
-                delivered = await log(
-                    interaction.guild,
-                    "🔒 Ticket closed",
-                    note + "\n⚠️ Transcript exceeded upload size limit, so no file was attached.",
-                )
-            if not delivered and not saved_path:
-                await keep_open("❌ Ticket kept open", "I couldn't post the transcript in the log channel or save a local copy, so I didn't delete this ticket. Ask an admin to fix the log channel, then close again.")
+                note += "\\n⚠️ Transcript was trimmed to fit the upload limit; the newest messages were retained."
+            file = discord.File(io.BytesIO(data), filename="transcript-" + name + ".txt")
+            delivered = await log(interaction.guild, "🔒 Ticket closed", note, file=file)
+            if not delivered:
+                await keep_open("❌ Ticket kept open", "I couldn't post the transcript in the log channel (it's missing, or I can't send "
+                                "files there), so I didn't delete this ticket. Ask an admin to fix the log channel, then close again.")
                 return
             # 3) now it's safe to delete
             try:
@@ -1838,20 +1871,6 @@ def game_xp(guild, member, amount):
     return given, add_xp(guild, member, given)
 
 
-# level -> role name (must match the Discord role names exactly)
-LEVEL_ROLES = {5: "Rookie 🌱", 10: "Sidekick 🦸", 25: "Hero ⚡", 50: "Legend 🔥", 75: "Mythic 👑", 100: "Immortal 🌌"}
-level_role_locks = {}  # (guild_id, user_id) -> asyncio.Lock so rapid level-ups serialize cleanly
-
-
-def get_level_role_lock(guild_id, user_id):
-    key = (guild_id, user_id)
-    lock = level_role_locks.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        level_role_locks[key] = lock
-    return lock
-
-
 async def announce_level(channel, member, new_level):
     if not new_level:
         return
@@ -1861,7 +1880,21 @@ async def announce_level(channel, member, new_level):
         await channel.send(embed=embed)
     except discord.HTTPException:
         pass
-    asyncio.create_task(give_level_role(member, new_level))  # serialized per member inside give_level_role
+    asyncio.create_task(give_level_role(member, new_level))  # don't slow button replies
+
+
+# level -> role name (must match the Discord role names exactly)
+LEVEL_ROLES = {5: "Rookie 🌱", 10: "Sidekick 🦸", 25: "Hero ⚡", 50: "Legend 🔥", 75: "Mythic 👑", 100: "Immortal 🌌"}
+level_role_locks = {}  # serialize role updates when a member levels up more than once quickly
+
+
+def level_role_lock(member):
+    key = (member.guild.id, member.id)
+    lock = level_role_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        level_role_locks[key] = lock
+    return lock
 
 
 def level_role_name(level):
@@ -1870,10 +1903,11 @@ def level_role_name(level):
 
 
 async def give_level_role(member, level):
-    """Give the highest level role reached and remove lower ones, serialized per member."""
-    async with get_level_role_lock(member.guild.id, member.id):
-        current_data = levels.get(str(member.guild.id), {}).get(str(member.id), {})
-        effective_level = max(level, current_data.get("level", 0)) if isinstance(current_data, dict) else level
+    """Give the highest level role reached and remove lower ones, without overlapping updates."""
+    async with level_role_lock(member):
+        current = levels.get(str(member.guild.id), {}).get(str(member.id), {})
+        current_level = current.get("level", 0) if isinstance(current, dict) else 0
+        effective_level = max(level, current_level) if isinstance(current_level, int) and not isinstance(current_level, bool) else level
         name = level_role_name(effective_level)
         role = name and discord.utils.get(member.guild.roles, name=name)
         if not role:
@@ -2530,16 +2564,15 @@ def load_bug_cooldowns():
     raw = load_json(BUG_COOLDOWN_FILE)
     now = time.time()
     cleaned = {}
-    if isinstance(raw, dict):
-        for uid, ts in raw.items():
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
-                # keep recent timestamps so cooldowns survive restarts without growing forever
-                if now - ts < BUG_COOLDOWN * 2:
-                    cleaned[str(uid)] = float(ts)
+    for uid, stamp in raw.items():
+        if (str(uid).isascii() and str(uid).isdigit()
+                and isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+                and 0 <= now - stamp < BUG_COOLDOWN):
+            cleaned[str(uid)] = float(stamp)
     return cleaned
 
 
-bug_last = load_bug_cooldowns()  # user id -> time of last report
+bug_last = load_bug_cooldowns()  # cooldowns survive normal restarts
 HAS_MODAL_UPLOAD = hasattr(discord.ui, "Label") and hasattr(discord.ui, "FileUpload")
 
 
@@ -2563,9 +2596,15 @@ class BugModal(SafeModal, title="🐛 Report a bug"):
         if channel is None:
             await tell(interaction, "There's no #" + BUG_CHANNEL + " channel. Tell an admin.")
             return
-        prev_ts = bug_last.get(uid_key)
-        bug_last[uid_key] = time.time()  # stamp now so two forms submitted together can't both post
-        save_json(BUG_COOLDOWN_FILE, bug_last)
+        previous_stamp = bug_last.get(uid_key)
+        bug_last[uid_key] = time.time()  # stamp before the first await so two open forms cannot both post
+        if not save_json(BUG_COOLDOWN_FILE, bug_last):
+            if previous_stamp is None:
+                bug_last.pop(uid_key, None)
+            else:
+                bug_last[uid_key] = previous_stamp
+            await tell(interaction, SAVE_FAILED)
+            return
         embed = make_embed("🐛 Bug report", self.what.value.strip(), RED)
         embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
         if self.steps.value.strip():
@@ -2595,10 +2634,10 @@ class BugModal(SafeModal, title="🐛 Report a bug"):
                 embed.add_field(name="Files", value="Upload failed, so they were left out.", inline=False)
                 await channel.send(embed=embed)
         except discord.HTTPException as e:
-            if prev_ts is None:
+            if previous_stamp is None:
                 bug_last.pop(uid_key, None)
             else:
-                bug_last[uid_key] = prev_ts
+                bug_last[uid_key] = previous_stamp
             save_json(BUG_COOLDOWN_FILE, bug_last)
             why = "I'm not allowed to post in " if isinstance(e, discord.Forbidden) else "Discord wouldn't let me post in "
             await tell(interaction, why + channel.mention + ". Tell an admin.")
@@ -2643,42 +2682,50 @@ async def userinfo(ctx, member: discord.Member = None):
 
 # ---------- GIVEAWAYS ----------
 GIVEAWAY_FILE = "giveaways.json"
-GIVEAWAY_KEYS = {"guild": int, "channel": int, "prize": str, "winners": int, "end": int, "entrants": list}
 
 
-def _clean_entrant_id(uid):
-    if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
-        return uid
-    if isinstance(uid, str) and uid.isascii() and uid.isdigit():
-        val = int(uid)
-        return val if val > 0 else None
-    return None
+def clean_giveaway_entry(raw):
+    """Validate persisted giveaway data and normalize entrant IDs before timers use it."""
+    if not isinstance(raw, dict):
+        return None
+    for key in ("guild", "channel", "winners", "end"):
+        value = raw.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            return None
+    prize = raw.get("prize")
+    entrants = raw.get("entrants")
+    if not isinstance(prize, str) or not prize.strip() or not isinstance(entrants, list):
+        return None
+    if not 1 <= raw["winners"] <= 20:
+        return None
+
+    clean_ids = []
+    seen = set()
+    for value in entrants:
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            uid = value
+        elif isinstance(value, str) and value.isascii() and value.isdigit() and int(value) > 0:
+            uid = int(value)
+        else:
+            continue
+        if uid not in seen:
+            clean_ids.append(uid)
+            seen.add(uid)
+
+    cleaned = dict(raw)
+    cleaned["entrants"] = clean_ids
+    if "host" in cleaned and (not isinstance(cleaned["host"], int) or isinstance(cleaned["host"], bool) or cleaned["host"] <= 0):
+        cleaned.pop("host")
+    return cleaned
 
 
-def is_valid_giveaway_entry(g):
-    if not isinstance(g, dict) or not all(isinstance(g.get(k), t) for k, t in GIVEAWAY_KEYS.items()):
-        return False
-    if g["guild"] <= 0 or g["channel"] <= 0 or not g["prize"].strip():
-        return False
-    winners = g["winners"]
-    end = g["end"]
-    if isinstance(winners, bool) or not (1 <= winners <= 20):
-        return False
-    if isinstance(end, bool) or end <= 0:
-        return False
-    cleaned = []
-    for raw_uid in g["entrants"]:
-        uid = _clean_entrant_id(raw_uid)
-        if uid is not None and uid not in cleaned:
-            cleaned.append(uid)
-    g["entrants"] = cleaned
-    return True
-
-
-giveaways = {
-    mid: g for mid, g in load_json(GIVEAWAY_FILE).items()
-    if str(mid).isascii() and str(mid).isdigit() and is_valid_giveaway_entry(g)
-}
+_raw_giveaways = load_json(GIVEAWAY_FILE)
+giveaways = {}
+for _mid, _entry in _raw_giveaways.items():
+    if str(_mid).isascii() and str(_mid).isdigit() and int(_mid) > 0:
+        _cleaned = clean_giveaway_entry(_entry)
+        if _cleaned is not None:
+            giveaways[str(_mid)] = _cleaned
 giveaway_tasks = {}  # message_id -> task that ends it (kept so it isn't garbage-collected)
 giveaway_stop = {}  # message_id -> Event; /endgiveaway sets it to wake the timer early (no task cancelling)
 giveaway_edits = {}  # message_id -> pending Entries-count edit, so many clicks = one edit every 30s
@@ -2787,9 +2834,16 @@ async def end_giveaway(mid):
             await asyncio.wait_for(giveaway_stop.setdefault(mid, asyncio.Event()).wait(), max(0, g["end"] - time.time()))
         except TimeoutError:
             pass
-        # remove first: a crash after this means no announcement, never a second draw
-        giveaways.pop(mid, None)
-        save_json(GIVEAWAY_FILE, giveaways)
+        # Persist removal before drawing so a restart cannot draw the same giveaway twice.
+        removed = giveaways.pop(mid, None)
+        if removed is None:
+            return
+        if not save_json(GIVEAWAY_FILE, giveaways):
+            giveaways[mid] = removed
+            print("WARNING: couldn't persist giveaway completion for", mid, "- retrying in 30 seconds")
+            await asyncio.sleep(30)
+            giveaway_tasks[mid] = asyncio.create_task(end_giveaway(mid))
+            return
         pending = giveaway_edits.pop(mid, None)
         if pending:
             pending.cancel()  # a late Entries edit must not overwrite the ENDED embed
@@ -2820,8 +2874,10 @@ async def end_giveaway(mid):
     except Exception:
         logging.exception("Giveaway " + mid + " failed to end")
     finally:
-        giveaway_tasks.pop(mid, None)
-        giveaway_stop.pop(mid, None)
+        current = asyncio.current_task()
+        if giveaway_tasks.get(mid) is current:
+            giveaway_tasks.pop(mid, None)
+            giveaway_stop.pop(mid, None)
 
 
 @bot.hybrid_command(description="Start a giveaway (admin)")
@@ -2835,8 +2891,15 @@ async def giveaway(ctx, minutes: int, winners: int, *, prize: str):
     prize = discord.utils.escape_markdown(prize[:200])
     end = int(time.time()) + minutes * 60
     g = {"guild": ctx.guild.id, "channel": ctx.channel.id, "prize": prize, "winners": winners, "end": end, "host": ctx.author.id, "entrants": []}
+    giveaway_role = discord.utils.get(ctx.guild.roles, name="Giveaways 🎉")
+    ping_content = giveaway_role.mention if giveaway_role else None
     try:
-        msg = await ctx.channel.send(embed=giveaway_embed(g), view=GiveawayView())
+        msg = await ctx.channel.send(
+            content=ping_content,
+            embed=giveaway_embed(g),
+            view=GiveawayView(),
+            allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False),
+        )
     except discord.HTTPException:
         await reply(ctx, make_embed("❌ Missing permission", "I couldn't post in this channel.", RED), private=True)
         return
@@ -2876,7 +2939,12 @@ async def endgiveaway(ctx, message_id: str = None):
     if ev.is_set():
         await reply(ctx, make_embed("ℹ️ Already ending", "That giveaway is already being ended.", GOLD), private=True)
         return
+    previous_end = giveaways[mid]["end"]
     giveaways[mid]["end"] = int(time.time())  # so the ended embed shows the real end time
+    if not save_json(GIVEAWAY_FILE, giveaways):
+        giveaways[mid]["end"] = previous_end
+        await reply(ctx, make_embed("❌ Couldn't end giveaway", SAVE_FAILED, RED), private=True)
+        return
     prize = giveaways[mid]["prize"]
     ev.set()  # wakes the timer task, which draws winners as normal
     await reply(ctx, make_embed("🎉 Ending giveaway", "Picking winners now.", GREEN), private=True)
