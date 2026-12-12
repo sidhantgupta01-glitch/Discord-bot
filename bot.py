@@ -2989,16 +2989,9 @@ async def update_member_count():
             _member_count_updates_paused = True
             return
 
-        me = guild.me
-        if me is None:
-            return
-        perms = channel.permissions_for(me)
-        if not perms.view_channel or not perms.manage_channels:
-            if not _member_count_warning_sent:
-                print("WARNING: member-count channel requires View Channel and Manage Channels; updates paused")
-                _member_count_warning_sent = True
-            _member_count_updates_paused = True
-            return
+        # Do not pre-emptively pause based on permissions_for(). Cached role and
+        # overwrite state can be stale; the channel edit request is authoritative.
+        # Discord requires Manage Channels to rename this voice/stage channel.
 
         count = guild.member_count
         if count is None:
@@ -3010,7 +3003,15 @@ async def update_member_count():
                 print("Updated member-count channel:", name)
             except discord.Forbidden as e:
                 if not _member_count_warning_sent:
-                    print("WARNING: Discord denied the member-count channel rename (check channel permissions/ownership) -", repr(e))
+                    print(
+                        "WARNING: Discord denied the member-count channel rename. "
+                        "Check that the bot has Manage Channels in this channel and "
+                        "that no channel/category overwrite denies it. "
+                        "Guild ID:", guild.id,
+                        "Channel ID:", channel.id,
+                        "Bot ID:", bot.user.id,
+                        "API error:", repr(e),
+                    )
                     _member_count_warning_sent = True
                 _member_count_updates_paused = True
             except discord.HTTPException as e:
