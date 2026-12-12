@@ -1145,7 +1145,7 @@ async def build_transcript(channel, closed_by):
         "Closed at: " + now,
         "-" * 50,
     ]
-    header = "\\n".join(header_lines) + "\\n"
+    header = "\n".join(header_lines) + "\n"
     footer_reserve = 1500  # room for trim/history warnings and the final message count
     body_limit = max(1024, MAX_TRANSCRIPT_BYTES - len(header.encode("utf-8")) - footer_reserve)
     entries = []
@@ -1168,18 +1168,18 @@ async def build_transcript(channel, closed_by):
                 message_text = (message_text + " " if message_text else "") + "[Attachments: " + attachment_text + "]"
 
             entry = "[" + ts + "] " + str(msg.author) + " (" + str(msg.author.id) + "): " + (message_text or "[empty]")
-            entry_bytes = (entry + "\\n").encode("utf-8")
+            entry_bytes = (entry + "\n").encode("utf-8")
             if len(entry_bytes) > body_limit:
                 marker = " …[message text shortened to fit transcript]..."
-                allowance = max(0, body_limit - len((marker + "\\n").encode("utf-8")))
+                allowance = max(0, body_limit - len((marker + "\n").encode("utf-8")))
                 shortened = entry_bytes[:allowance].decode("utf-8", errors="ignore")
                 entry = shortened + marker
-                entry_bytes = (entry + "\\n").encode("utf-8")
+                entry_bytes = (entry + "\n").encode("utf-8")
                 truncated = True
 
             while entries and body_bytes + len(entry_bytes) > body_limit:
                 removed = entries.pop(0)
-                body_bytes -= len((removed + "\\n").encode("utf-8"))
+                body_bytes -= len((removed + "\n").encode("utf-8"))
                 truncated = True
 
             if body_bytes + len(entry_bytes) <= body_limit:
@@ -1201,14 +1201,14 @@ async def build_transcript(channel, closed_by):
         footer_lines.append(warning)
     footer_lines.extend(["-" * 50, str(count) + " message(s)" + ("" if complete else " (INCOMPLETE)") + (" (TRIMMED)" if truncated else "")])
 
-    data = (header + ("\\n".join(footer_lines[:1]) + "\\n" if footer_lines and truncated else "")
-            + "\\n".join(entries) + ("\\n" if entries else "")
-            + ("\\n".join(footer_lines[1:] if truncated else footer_lines) + "\\n"))
+    data = (header + ("\n".join(footer_lines[:1]) + "\n" if footer_lines and truncated else "")
+            + "\n".join(entries) + ("\n" if entries else "")
+            + ("\n".join(footer_lines[1:] if truncated else footer_lines) + "\n"))
     encoded = data.encode("utf-8")
     # Final guard for unusual long metadata/warnings; preserve the header and newest tail.
     if len(encoded) > MAX_TRANSCRIPT_BYTES:
         truncated = True
-        prefix = header.encode("utf-8") + b"[Transcript shortened to remain within upload limit.]\\n"
+        prefix = header.encode("utf-8") + b"[Transcript shortened to remain within upload limit.]\n"
         room = max(0, MAX_TRANSCRIPT_BYTES - len(prefix))
         suffix = encoded[-room:].decode("utf-8", errors="ignore").encode("utf-8") if room else b""
         encoded = prefix + suffix
@@ -1279,7 +1279,7 @@ class ConfirmCloseView(SafeView):
             # 2) deliver the bounded transcript; only delete the ticket if the log upload worked
             note = "#" + name + " closed by " + interaction.user.mention
             if truncated:
-                note += "\\n⚠️ Transcript was trimmed to fit the upload limit; the newest messages were retained."
+                note += "\n⚠️ Transcript was trimmed to fit the upload limit; the newest messages were retained."
             file = discord.File(io.BytesIO(data), filename="transcript-" + name + ".txt")
             delivered = await log(interaction.guild, "🔒 Ticket closed", note, file=file)
             if not delivered:
@@ -2134,7 +2134,7 @@ def valid_score(s):
 async def fetch_questions(topic):
     """Get 10 questions from opentdb.com. Falls back to the backup list."""
     global last_trivia_fetch
-    url = "[https://opentdb.com/api.php?amount=10&type=multiple](https://opentdb.com/api.php?amount=10&type=multiple)"
+    url = "https://opentdb.com/api.php?amount=10&type=multiple"
     if TOPICS.get(topic):
         url += "&category=" + str(TOPICS[topic])
     try:
