@@ -25,6 +25,15 @@ load_dotenv()  # reads .env if it exists (local testing only)
 TOKEN = os.getenv("TOKEN")  # set in .env locally, or in the host's settings
 GAME_LINK = "https://www.roblox.com/games/YOUR_GAME_ID"
 GAME_READY = "YOUR_GAME_ID" not in GAME_LINK  # link hidden until the real one is pasted above
+ROBLOX_GROUP_URL = ""  # optional: e.g. "https://www.roblox.com/communities/YOUR_GROUP_ID"
+GAME_CODES = [
+    # ("RELEASE", "+50 Coins"),
+]
+GAME_FAQ = (
+    "**When is the next update?** Follow announcements and sneak peeks in the server.\n"
+    "**How do I report a bug or exploiter?** Use `/bugreport` or open a ticket in the support category.\n"
+    "**Can I appeal a ban?** Yes—open a ticket and select **Ban Appeal**."
+)
 WELCOME_CHANNEL = "bot-test"     # name of your welcome channel
 VERIFY_CHANNEL = "verify"        # name of your verify channel (for the welcome message link)
 AUTO_ROLE = "Member"             # role given after verifying
@@ -320,7 +329,7 @@ HELP = {
                       ("timeout", "Timeout a member"), ("untimeout", "Remove a member's timeout"),
                       ("kick", "Kick a member"), ("ban", "Ban a member"), ("clear", "Delete messages"), ("lock", "Lock this channel"), ("unlock", "Unlock this channel")],
     "🎫 Tickets (Staff)": [("add", "Add a member to this ticket"), ("remove", "Remove a member from this ticket")],
-    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("rolespanel", "Post the ping-role buttons"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules"), ("giveaway", "Start a giveaway"), ("endgiveaway", "End a giveaway early")],
+    "⚙️ Admin": [("ping", "Check the bot is online"), ("verifypanel", "Post the verify button"), ("rolespanel", "Post the ping-role buttons"), ("ticketpanel", "Post the ticket button"), ("rules", "Post the server rules"), ("infopanel", "Post the server info panel"), ("gamepanel", "Post the game info panel"), ("giveaway", "Start a giveaway"), ("endgiveaway", "End a giveaway early")],
 }
 
 
@@ -1560,6 +1569,154 @@ async def rules(ctx):
         await ctx.send("Rules posted.", ephemeral=True)
 
 
+# ---------- SERVER & GAME INFO PANELS ----------
+class ServerInfoView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Level Roles", emoji="⭐", style=discord.ButtonStyle.blurple, custom_id="infopanel:levels")
+    async def level_roles(self, interaction, button):
+        lines = ["Earn XP by chatting and playing `/trivia` or `/guess`!\n"]
+        for lvl, role_name in sorted(LEVEL_ROLES.items()):
+            lines.append("**Level " + str(lvl) + "** → " + role_name)
+        await interaction.response.send_message(
+            embed=make_embed("⭐ Level Rewards", "\n".join(lines), GOLD),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Bot Commands", emoji="📖", style=discord.ButtonStyle.grey, custom_id="infopanel:cmds")
+    async def quick_cmds(self, interaction, button):
+        text = (
+            "`/rank` — Check your level & XP card\n"
+            "`/leaderboard` — Top 10 active members\n"
+            "`/trivia` — Endless trivia for XP\n"
+            "`/guess` — Number guessing game\n"
+            "`/suggest` — Submit an idea\n"
+            "`/bugreport` — Report a game bug"
+        )
+        await interaction.response.send_message(
+            embed=make_embed("📖 Member Commands", text, BLUE),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Invite Link", emoji="🔗", style=discord.ButtonStyle.green, custom_id="infopanel:invite")
+    async def invite_link(self, interaction, button):
+        try:
+            invites = await interaction.guild.invites()
+            permanent = next((i for i in invites if i.max_age == 0 and not i.revoked), None)
+            inv = permanent or await interaction.channel.create_invite(max_age=0, max_uses=0, reason="Server info panel invite")
+            await interaction.response.send_message(
+                embed=make_embed("🔗 Server Invite", "Share this link to invite friends:\n" + inv.url, GREEN),
+                ephemeral=True,
+            )
+        except discord.HTTPException:
+            await tell(interaction, "I couldn't fetch or create a server invite link.")
+
+
+def build_serverinfo_embed(guild):
+    verify_ch = find_channel(guild, VERIFY_CHANNEL_ID, VERIFY_CHANNEL)
+    suggest_ch = discord.utils.get(guild.text_channels, name=SUGGEST_CHANNEL)
+    bug_ch = discord.utils.get(guild.text_channels, name=BUG_CHANNEL)
+
+    desc = (
+        LINE + "\n**WELCOME TO " + guild.name.upper() + "!**\n"
+        "Chat with the community, earn XP, join giveaways, and follow game development.\n\n"
+        "**🚀 Quick Start**\n"
+        "• **Verify:** " + (verify_ch.mention if verify_ch else "#" + VERIFY_CHANNEL) + " — Unlock all channels\n"
+        "• **Suggestions:** " + (suggest_ch.mention if suggest_ch else "#" + SUGGEST_CHANNEL) + " — Pitch ideas & vote\n"
+        "• **Bug Reports:** " + (bug_ch.mention if bug_ch else "#" + BUG_CHANNEL) + " — Report glitches to devs\n"
+        "• **Support:** Open a ticket in **" + TICKET_CATEGORY + "** (don't DM staff for help)"
+    )
+
+    embed = make_embed("ℹ️ " + guild.name + " — Server Info", desc, BLUE)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    if guild.owner:
+        embed.add_field(name="👑 Owner", value=guild.owner.mention, inline=True)
+    embed.add_field(name="👥 Members", value=str(guild.member_count), inline=True)
+    embed.add_field(name="📅 Created", value="<t:" + str(int(guild.created_at.timestamp())) + ":D>", inline=True)
+    return embed
+
+
+@bot.hybrid_command(description="Post the server info panel (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def infopanel(ctx):
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
+    embed = build_serverinfo_embed(ctx.guild)
+    await remove_old_panel(ctx.channel, embed.title)
+    try:
+        await ctx.channel.send(embed=embed, view=ServerInfoView())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
+        return
+    if ctx.interaction:
+        await ctx.send("Server info panel posted.", ephemeral=True)
+
+
+class GameInfoView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+        if GAME_READY:
+            self.add_item(discord.ui.Button(label="Play Game", emoji="🎮", url=GAME_LINK))
+        if ROBLOX_GROUP_URL.startswith(("https://", "http://")):
+            self.add_item(discord.ui.Button(label="Roblox Group", emoji="👥", url=ROBLOX_GROUP_URL))
+
+    @discord.ui.button(label="Active Codes", emoji="🎟️", style=discord.ButtonStyle.green, custom_id="gamepanel:codes")
+    async def active_codes(self, interaction, button):
+        if GAME_CODES:
+            lines = ["Redeem these in-game:\n"] + ["`{}` — {}".format(code, reward) for code, reward in GAME_CODES]
+        else:
+            lines = ["No active promo codes right now. Check back after updates!"]
+        await interaction.response.send_message(
+            embed=make_embed("🎟️ Promo Codes", "\n".join(lines), GREEN),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="FAQ", emoji="❓", style=discord.ButtonStyle.grey, custom_id="gamepanel:faq")
+    async def game_faq(self, interaction, button):
+        await interaction.response.send_message(
+            embed=make_embed("❓ Game FAQ", GAME_FAQ, BLUE),
+            ephemeral=True,
+        )
+
+
+def build_gameinfo_embed(guild):
+    status = "🟢 **Live Now!**" if GAME_READY else "🟡 **In Development** — Stay tuned for launch!"
+    desc = (
+        LINE + "\n**ABOUT THE GAME**\n"
+        "Jump into action, unlock abilities, level up, and compete with the community.\n\n"
+        "**📡 Status**\n" + status + "\n\n"
+        "**🕹️ Platforms & Controls**\n"
+        "• **Devices:** PC, Mobile & Console\n"
+        "• **Basics:** Move with `WASD`, sprint with `Shift`, use `/bugreport` if anything breaks"
+    )
+    embed = make_embed("🎮 Game Info", desc, GOLD)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    return embed
+
+
+@bot.hybrid_command(description="Post the game info panel (admin)")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+@discord.app_commands.default_permissions(administrator=True)
+async def gamepanel(ctx):
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
+    embed = build_gameinfo_embed(ctx.guild)
+    await remove_old_panel(ctx.channel, embed.title)
+    try:
+        await ctx.channel.send(embed=embed, view=GameInfoView())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
+        return
+    if ctx.interaction:
+        await ctx.send("Game info panel posted.", ephemeral=True)
+
+
 # ---------- LEVELS / XP ----------
 XP_FILE = "levels.json"
 XP_COOLDOWN = 60  # seconds between XP gains per user (stops spam farming)
@@ -2631,6 +2788,8 @@ async def setup_hook():
     bot.add_view(TicketView())
     bot.add_view(CloseView())
     bot.add_view(PingRolesView())
+    bot.add_view(ServerInfoView())
+    bot.add_view(GameInfoView())
     bot.add_view(GiveawayView())
     for mid in list(giveaways):  # giveaways that were running before a restart
         giveaway_tasks[mid] = asyncio.create_task(end_giveaway(mid))
