@@ -2968,29 +2968,7 @@ async def update_member_count():
                 )
                 _member_count_warning_sent = True
             return
-                # --- ADD THIS DEBUG BLOCK RIGHT BEFORE fetch_channel ---
-        print("="*60)
-        print(f"DEBUG: Running Bot ID: {bot.user.id}")
-        print(f"DEBUG: Target Guild ID: {MEMBER_COUNT_GUILD_ID}")
-        print(f"DEBUG: Bot is in this guild: {guild is not None}")
         
-        if guild:
-            print(f"DEBUG: Guild Name: {guild.name}")
-            print(f"DEBUG: Bot has Administrator: {guild.me.guild_permissions.administrator}")
-            
-        cached_channel = guild.get_channel(MEMBER_COUNT_CHANNEL_ID) if guild else None
-        print(f"DEBUG: Channel ID {MEMBER_COUNT_CHANNEL_ID} in bot's cache: {cached_channel is not None}")
-        
-        if cached_channel:
-            print(f"DEBUG: Cached Channel Name: {cached_channel.name}")
-            print(f"DEBUG: Cached Channel Type: {type(cached_channel).__name__}")
-        else:
-            print("DEBUG: ⚠️ CRITICAL: Channel ID NOT FOUND in this guild!")
-            print("DEBUG: Here are the ACTUAL Voice Channel IDs in this guild:")
-            for vc in (guild.voice_channels if guild else []):
-                print(f"   -> {vc.name} (ID: {vc.id})")
-        print("="*60)
-        # --- END DEBUG BLOCK ---
         # Fetch from Discord instead of trusting a possibly stale cached channel
         # object. This also verifies that the bot can currently resolve this ID.
         try:
@@ -3003,6 +2981,18 @@ async def update_member_count():
                     "Expected category:", MEMBER_COUNT_CATEGORY_ID,
                     "Channel:", MEMBER_COUNT_CHANNEL_ID,
                     "Bot:", getattr(bot.user, "id", None),
+                    "API error:", repr(e),
+                )
+                _member_count_warning_sent = True
+            _member_count_updates_paused = True
+            return
+        except discord.NotFound as e:
+            if not _member_count_warning_sent:
+                print(
+                    "WARNING: member-count channel ID does not exist or is not available to this bot.",
+                    "Expected guild:", MEMBER_COUNT_GUILD_ID,
+                    "Expected category:", MEMBER_COUNT_CATEGORY_ID,
+                    "Channel:", MEMBER_COUNT_CHANNEL_ID,
                     "API error:", repr(e),
                 )
                 _member_count_warning_sent = True
