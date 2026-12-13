@@ -3008,18 +3008,6 @@ async def update_member_count():
                 _member_count_warning_sent = True
             _member_count_updates_paused = True
             return
-        except discord.NotFound as e:
-            if not _member_count_warning_sent:
-                print(
-                    "WARNING: member-count channel ID does not exist or is not available to this bot.",
-                    "Expected guild:", MEMBER_COUNT_GUILD_ID,
-                    "Expected category:", MEMBER_COUNT_CATEGORY_ID,
-                    "Channel:", MEMBER_COUNT_CHANNEL_ID,
-                    "API error:", repr(e),
-                )
-                _member_count_warning_sent = True
-            _member_count_updates_paused = True
-            return
 
         if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
             if not _member_count_warning_sent:
