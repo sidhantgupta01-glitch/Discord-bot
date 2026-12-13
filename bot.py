@@ -2991,10 +2991,6 @@ async def update_member_count():
                 print(f"   -> {vc.name} (ID: {vc.id})")
         print("="*60)
         # --- END DEBUG BLOCK ---
-
-        try:
-            channel = await bot.fetch_channel(MEMBER_COUNT_CHANNEL_ID)
-        # ... rest of your code ...
         # Fetch from Discord instead of trusting a possibly stale cached channel
         # object. This also verifies that the bot can currently resolve this ID.
         try:
