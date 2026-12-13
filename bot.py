@@ -2938,6 +2938,7 @@ async def log_edit(before, after):
 MEMBER_COUNT_PREFIX = "📈・Members: "
 MEMBER_COUNT_CHANNEL_ID = 1579890599799033866
 MEMBER_COUNT_GUILD_ID = 1575494377885798491
+MEMBER_COUNT_CATEGORY_ID = 1579890433646133309
 _member_count_warning_sent = False
 _member_count_updates_paused = False
 
@@ -2957,41 +2958,81 @@ async def update_member_count():
     if _member_count_updates_paused:
         return
     try:
-        # This is an explicitly configured channel ID; do not depend on its name/prefix.
         guild = bot.get_guild(MEMBER_COUNT_GUILD_ID)
         if guild is None:
             if not _member_count_warning_sent:
-                print("WARNING: member-count server not found; check MEMBER_COUNT_GUILD_ID and bot membership")
+                print(
+                    "WARNING: member-count server not found.",
+                    "Expected guild:", MEMBER_COUNT_GUILD_ID,
+                    "Bot user:", getattr(bot.user, "id", None),
+                )
                 _member_count_warning_sent = True
             return
 
-        channel = guild.get_channel(MEMBER_COUNT_CHANNEL_ID)
-        if channel is None:
-            try:
-                channel = await guild.fetch_channel(MEMBER_COUNT_CHANNEL_ID)
-            except discord.Forbidden as e:
-                if not _member_count_warning_sent:
-                    print("WARNING: bot cannot access the configured member-count channel; check View Channel and Manage Channels permissions -", repr(e))
-                    _member_count_warning_sent = True
-                _member_count_updates_paused = True
-                return
-            except discord.NotFound as e:
-                if not _member_count_warning_sent:
-                    print("WARNING: configured member-count channel ID was not found in the configured server -", repr(e))
-                    _member_count_warning_sent = True
-                _member_count_updates_paused = True
-                return
-
-        if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+        # Fetch from Discord instead of trusting a possibly stale cached channel
+        # object. This also verifies that the bot can currently resolve this ID.
+        try:
+            channel = await bot.fetch_channel(MEMBER_COUNT_CHANNEL_ID)
+        except discord.Forbidden as e:
             if not _member_count_warning_sent:
-                print("WARNING: configured member-count channel is not a voice/stage channel; check MEMBER_COUNT_CHANNEL_ID")
+                print(
+                    "WARNING: Discord refused to let the bot fetch the member-count channel.",
+                    "Expected guild:", MEMBER_COUNT_GUILD_ID,
+                    "Expected category:", MEMBER_COUNT_CATEGORY_ID,
+                    "Channel:", MEMBER_COUNT_CHANNEL_ID,
+                    "Bot:", getattr(bot.user, "id", None),
+                    "API error:", repr(e),
+                )
+                _member_count_warning_sent = True
+            _member_count_updates_paused = True
+            return
+        except discord.NotFound as e:
+            if not _member_count_warning_sent:
+                print(
+                    "WARNING: member-count channel ID does not exist or is not available to this bot.",
+                    "Expected guild:", MEMBER_COUNT_GUILD_ID,
+                    "Expected category:", MEMBER_COUNT_CATEGORY_ID,
+                    "Channel:", MEMBER_COUNT_CHANNEL_ID,
+                    "API error:", repr(e),
+                )
                 _member_count_warning_sent = True
             _member_count_updates_paused = True
             return
 
-        # Do not pre-emptively pause based on permissions_for(). Cached role and
-        # overwrite state can be stale; the channel edit request is authoritative.
-        # Discord requires Manage Channels to rename this voice/stage channel.
+        if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+            if not _member_count_warning_sent:
+                print(
+                    "WARNING: configured member-count channel is not a voice/stage channel.",
+                    "Resolved type:", type(channel).__name__,
+                    "Channel ID:", getattr(channel, "id", None),
+                )
+                _member_count_warning_sent = True
+            _member_count_updates_paused = True
+            return
+
+        actual_guild_id = channel.guild.id
+        actual_category_id = channel.category_id
+        me = channel.guild.me
+        permissions = channel.permissions_for(me) if me is not None else None
+        if actual_guild_id != MEMBER_COUNT_GUILD_ID:
+            if not _member_count_warning_sent:
+                print(
+                    "WARNING: member-count channel resolved in the wrong guild.",
+                    "Expected guild:", MEMBER_COUNT_GUILD_ID,
+                    "Actual guild:", actual_guild_id,
+                    "Channel:", channel.id,
+                )
+                _member_count_warning_sent = True
+            _member_count_updates_paused = True
+            return
+
+        if actual_category_id != MEMBER_COUNT_CATEGORY_ID:
+            print(
+                "WARNING: member-count channel parent category differs from configuration.",
+                "Expected category:", MEMBER_COUNT_CATEGORY_ID,
+                "Actual category:", actual_category_id,
+                "Channel:", channel.id,
+            )
 
         count = guild.member_count
         if count is None:
@@ -3003,13 +3044,21 @@ async def update_member_count():
                 print("Updated member-count channel:", name)
             except discord.Forbidden as e:
                 if not _member_count_warning_sent:
+                    bot_roles = []
+                    if me is not None:
+                        bot_roles = [f"{role.name} ({role.id})" for role in me.roles]
                     print(
-                        "WARNING: Discord denied the member-count channel rename. "
-                        "Check that the bot has Manage Channels in this channel and "
-                        "that no channel/category overwrite denies it. "
-                        "Guild ID:", guild.id,
+                        "WARNING: Discord denied the member-count channel rename.",
+                        "Guild ID:", actual_guild_id,
                         "Channel ID:", channel.id,
-                        "Bot ID:", bot.user.id,
+                        "Channel name:", channel.name,
+                        "Channel type:", type(channel).__name__,
+                        "Expected category ID:", MEMBER_COUNT_CATEGORY_ID,
+                        "Actual category ID:", actual_category_id,
+                        "Bot ID:", getattr(bot.user, "id", None),
+                        "Cached view_channel:", getattr(permissions, "view_channel", None),
+                        "Cached manage_channels:", getattr(permissions, "manage_channels", None),
+                        "Bot roles:", bot_roles,
                         "API error:", repr(e),
                     )
                     _member_count_warning_sent = True
@@ -3019,7 +3068,6 @@ async def update_member_count():
                 print("WARNING: temporary member-count channel rename failure -", repr(e))
     except Exception:  # an error would stop tasks.loop for good
         logging.exception("update_member_count failed")
-
 
 # ---------- DAILY BACKUP / RESTORE ----------
 BACKUP_FILES = (XP_FILE, WARN_FILE, CASE_FILE, LOCK_FILE, TRIVIA_FILE, "giveaways.json", "bug_cooldowns.json", TICKET_DELIVERIES_FILE)
