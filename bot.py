@@ -28,14 +28,6 @@ TOKEN = os.getenv("TOKEN")  # set in .env locally, or in the host's settings
 GAME_LINK = "https://www.roblox.com/games/YOUR_GAME_ID"
 GAME_READY = "YOUR_GAME_ID" not in GAME_LINK  # link hidden until the real one is pasted above
 ROBLOX_GROUP_URL = ""  # optional: e.g. "https://www.roblox.com/communities/YOUR_GROUP_ID"
-GAME_CODES = [
-    # ("RELEASE", "+50 Coins"),
-]
-GAME_FAQ = (
-    "**When is the next update?** Follow announcements and sneak peeks in the server.\n"
-    "**How do I report a bug or exploiter?** Use `/bugreport` or open a ticket in the support category.\n"
-    "**Can I appeal a ban?** Yes—open a ticket and select **Ban Appeal**."
-)
 WELCOME_CHANNEL = "bot-test"     # name of your welcome channel
 VERIFY_CHANNEL = "verify"        # name of your verify channel (for the welcome message link)
 AUTO_ROLE = "Member"             # role given after verifying
@@ -2189,24 +2181,6 @@ class GameInfoView(SafeView):
             self.add_item(discord.ui.Button(label="Play Game", emoji="🎮", url=GAME_LINK))
         if ROBLOX_GROUP_URL.startswith(("https://", "http://")):
             self.add_item(discord.ui.Button(label="Roblox Group", emoji="👥", url=ROBLOX_GROUP_URL))
-
-    @discord.ui.button(label="Active Codes", emoji="🎟️", style=discord.ButtonStyle.green, custom_id="gamepanel:codes")
-    async def active_codes(self, interaction, button):
-        if GAME_CODES:
-            lines = ["Redeem these in-game:\n"] + ["`{}` — {}".format(code, reward) for code, reward in GAME_CODES]
-        else:
-            lines = ["No active promo codes right now. Check back after updates!"]
-        await interaction.response.send_message(
-            embed=make_embed("🎟️ Promo Codes", "\n".join(lines), GREEN),
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="FAQ", emoji="❓", style=discord.ButtonStyle.grey, custom_id="gamepanel:faq")
-    async def game_faq(self, interaction, button):
-        await interaction.response.send_message(
-            embed=make_embed("❓ Game FAQ", GAME_FAQ, BLUE),
-            ephemeral=True,
-        )
 
 
 GAME_PANEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gamepanel")
