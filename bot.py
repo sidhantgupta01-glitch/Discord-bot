@@ -2217,20 +2217,51 @@ class GameInfoView(SafeView):
         )
 
 
-def build_gameinfo_embed(guild):
-    status = "🟢 **Live Now!**" if GAME_READY else "🟡 **In Development** — Stay tuned for launch!"
-    desc = (
-        LINE + "\n**ABOUT THE GAME**\n"
-        "Jump into action, unlock abilities, level up, and compete with the community.\n\n"
-        "**📡 Status**\n" + status + "\n\n"
-        "**🕹️ Platforms & Controls**\n"
-        "• **Devices:** PC, Mobile & Console\n"
-        "• **Basics:** Move with `WASD`, sprint with `Shift`, use `/bugreport` if anything breaks"
-    )
-    embed = make_embed("🎮 Game Info", desc, GOLD)
-    if guild.icon:
-        embed.set_thumbnail(url=guild.icon.url)
-    return embed
+GAME_PANEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gamepanel")
+GAME_PANEL_TITLE = "⚡ HERO RUSH | GAMEPLAY GUIDE"
+GAME_PANEL = [  # (title, text, image file in gamepanel/) — one embed each, same as the dev's webhook guide
+    (GAME_PANEL_TITLE,
+     "Welcome to HERO RUSH!\nEnter the battlefield, choose your favorite superhero, and compete against other players in fast-paced PvP combat. "
+     "Every character has a unique set of abilities, so learn your moves, master your combos, and defeat the opposing team.\n\n"
+     "**⚔️ GAME MODES**\n• **1v1** — Face off against another player.\n• **2v2** — Team up with a partner.\n• **3v3** — Fight alongside your team.",
+     "guide.png"),
+    ("🦸 CHOOSE YOUR HERO",
+     "Before entering the battlefield, select your superhero!\nEvery character has a unique set of abilities, attacks, and fighting styles.\n\n"
+     "Choose your fighter and get ready for battle!",
+     "heroes.png"),
+    ("⚔️ COMBAT CONTROLS",
+     "Learn the controls and unleash your hero's abilities in battle!\n\n"
+     "**🥊 BASIC ATTACK**\n**LEFT CLICK** — Punch opponents with your primary close-range attack.\nExample: Black Panther's slash. (Image 1)\n\n"
+     "**⚡ HERO ABILITIES**\n**[1]** — Repulsor Blast\n**[2]** — Micro-Missiles\n**[3]** — Unibeam\n(Image 2 - Iron Man example)\n"
+     "**[E]** — Character specific ability.\nFor example: AI Lock is available for Iron Man. Helps his missiles lock onto and home in on enemies.\n"
+     "Other heroes may have different special abilities or no equivalent ability.\n\n"
+     "Every hero has a unique set of attacks and abilities. Learn your character's moveset and master your fighting style!\n\n"
+     "**[Left Click] Black Panther Slash example:**",
+     "combat.png"),
+    ("[3] Iron Man Unibeam example:", "", "unibeam.webp"),
+    ("💨 MOBILITY GUIDE",
+     "Movement is essential for dodging attacks, chasing opponents, and navigating the battlefield.\n\n"
+     "**🏃 DODGE**\n**[C]** — Perform a quick dash in your direction of movement to evade attacks or close the distance between you and your opponent.\n\n"
+     "**✈️ FLIGHT**\nCertain characters have special abilities such as flight.\nExample: Iron Man — **[DOUBLE SPACE]** Double-jump to take flight and move through the air.\n\n"
+     "Master your movement to avoid enemy attacks and gain the advantage in battle!",
+     "mobility.png"),
+    ("🌩️ THE STORM",
+     "The storm begins closing in after **3 minutes** of gameplay!\nPlayers must stay within the safe zone as the storm approaches.\n\n"
+     "**⚠️ WATCH YOUR POSITION**\nAvoid getting caught outside the safe zone and keep track of the storm as the match progresses.\n\n"
+     "Stay inside the safe area to avoid the storm and keep fighting!",
+     "storm.webp"),
+]
+
+
+def build_game_panel():
+    """Returns (embeds, files). Files are re-opened each call because discord.File can only be sent once."""
+    embeds, files = [], []
+    for title, text, image in GAME_PANEL:
+        embed = make_embed(title, text, GOLD)
+        embed.set_image(url="attachment://" + image)
+        embeds.append(embed)
+        files.append(discord.File(os.path.join(GAME_PANEL_DIR, image), filename=image))
+    return embeds, files
 
 
 @bot.hybrid_command(description="Post the game info panel (admin)")
@@ -2240,13 +2271,21 @@ def build_gameinfo_embed(guild):
 async def gamepanel(ctx):
     if ctx.interaction:
         await ctx.defer(ephemeral=True)
-    embed = build_gameinfo_embed(ctx.guild)
-    await remove_old_panel(ctx.channel, embed.title)
     try:
-        await ctx.channel.send(embed=embed, view=GameInfoView())
-    except discord.HTTPException:
-        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
+        embeds, files = build_game_panel()
+    except OSError as e:
+        await reply(ctx, make_embed("❌ Panel images missing", "Couldn't open a file in gamepanel/: " + str(e)[:200], RED), private=True)
         return
+    await remove_old_panel(ctx.channel, "🎮 Game Info")  # the old one-embed panel
+    await remove_old_panel(ctx.channel, GAME_PANEL_TITLE)
+    try:
+        await ctx.channel.send(embeds=embeds, files=files, view=GameInfoView())
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel here. I need **Embed Links** and **Attach Files**.", RED), private=True)
+        return
+    finally:
+        for f in files:
+            f.close()
     if ctx.interaction:
         await ctx.send("Game info panel posted.", ephemeral=True)
 
