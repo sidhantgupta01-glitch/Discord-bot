@@ -985,7 +985,7 @@ async def clear(ctx, amount: int):
 
 
 LOCK_FILE = "locks.json"
-locks = load_json(LOCK_FILE)  # {channel_id: {"send": ..., "threads": ..., "create_threads": ..., "staff_added": bool}}
+locks = load_json(LOCK_FILE, create_if_missing=True)  # {channel_id: {"send": ..., "threads": ..., "create_threads": ..., "staff_added": bool}}
 
 
 @bot.hybrid_command(description="Lock this channel so members can't talk")
@@ -1123,7 +1123,7 @@ async def set_lock(ctx, locked, reason):
 
 # ---------- WARNINGS ----------
 WARN_FILE = "warns.json"
-warns = load_json(WARN_FILE)  # {guild_id: {user_id: [{"by":..., "reason":..., "time":...}]}}
+warns = load_json(WARN_FILE, create_if_missing=True)  # {guild_id: {user_id: [{"by":..., "reason":..., "time":...}]}}
 
 
 def user_warn_list(guild_id, user_id, create=False):
@@ -2285,7 +2285,7 @@ def clean_levels(raw):
 
 
 def load_levels():
-    return clean_levels(load_json(XP_FILE))  # bad/missing file = start fresh, never crash
+    return clean_levels(load_json(XP_FILE, create_if_missing=True))  # bad/missing file = start fresh, never crash
 
 
 levels = load_levels()
@@ -2589,7 +2589,7 @@ TOPICS = {  # name -> Open Trivia DB category (None = any topic)
     "Maths": 19, "History": 23, "Geography": 22, "Sports": 21, "Movies": 11, "Music": 12,
     "Anime": 31, "Animals": 27,
 }
-trivia_best = load_json(TRIVIA_FILE)  # {guild_id: {user_id: best_streak}}
+trivia_best = load_json(TRIVIA_FILE, create_if_missing=True)  # {guild_id: {user_id: best_streak}}
 BACKUP_TOPICS = ("Anything", "Video Games")  # the backup list is all gaming questions
 
 http_session = None
@@ -3371,7 +3371,7 @@ def clean_giveaway_entry(raw):
     return cleaned
 
 
-_raw_giveaways = load_json(GIVEAWAY_FILE)
+_raw_giveaways = load_json(GIVEAWAY_FILE, create_if_missing=True)
 giveaways = {}
 for _mid, _entry in _raw_giveaways.items():
     if str(_mid).isascii() and str(_mid).isdigit() and int(_mid) > 0:
