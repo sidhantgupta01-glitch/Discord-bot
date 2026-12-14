@@ -2249,7 +2249,7 @@ def build_game_panel():
     """Returns (embeds, files). Files are re-opened each call because discord.File can only be sent once."""
     embeds, files = [], []
     for title, text, image in GAME_PANEL:
-        embed = make_embed(title, text, GOLD)
+        embed = make_embed(title, text, discord.Color.from_rgb(0, 229, 255))  # cyan, matches the dev's guide
         embed.set_image(url="attachment://" + image)
         embeds.append(embed)
         files.append(discord.File(os.path.join(GAME_PANEL_DIR, image), filename=image))
