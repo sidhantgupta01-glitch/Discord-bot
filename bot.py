@@ -1284,7 +1284,7 @@ async def verifypanel(ctx):
         GREEN,
     )
     if ctx.guild.icon:
-        embed.set_image(url=ctx.guild.icon.with_size(1024).url)
+        embed.set_thumbnail(url=ctx.guild.icon.url)
     # Bloxlink gives the Member role; a link button needs no add_view.
     view = discord.ui.View(timeout=None)
     view.add_item(discord.ui.Button(label="Verify", emoji="✅", url="https://blox.link/verify/" + str(ctx.guild.id)))
