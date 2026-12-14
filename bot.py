@@ -1990,6 +1990,9 @@ class TicketView(SafeView):
         view.interaction = interaction
 
 
+priority_renames = {}  # channel id -> recent rename times
+
+
 @bot.hybrid_command(description="Set this ticket's priority (staff)")
 @commands.guild_only()
 @discord.app_commands.choices(level=[discord.app_commands.Choice(name=k.title(), value=k) for k in TICKET_PRIORITY])
@@ -2004,10 +2007,18 @@ async def priority(ctx, level: str):
     if level not in TICKET_PRIORITY:
         await reply(ctx, make_embed("❌ Unknown priority", "Use high, medium or low.", RED), private=True)
         return
+    # Discord allows 2 renames per channel per 10 min; past that discord.py silently waits, so check first
+    now = time.time()
+    recent = [t for t in priority_renames.get(ctx.channel.id, []) if now - t < 600]
+    if len(recent) >= 2:
+        wait = int(600 - (now - recent[0])) // 60 + 1
+        await reply(ctx, make_embed("⏳ Try later", "Discord only lets me rename a channel 2 times per 10 minutes. Try again in about " + str(wait) + " min.", GOLD), private=True)
+        return
+    priority_renames[ctx.channel.id] = recent + [now]
     try:
         await ctx.channel.edit(name=TICKET_PRIORITY[level] + ticket_base_name(ctx.channel.name))
-    except discord.HTTPException:  # Discord allows only 2 renames per channel every 10 minutes
-        await reply(ctx, make_embed("⏳ Try later", "Discord limits channel renames (2 per 10 minutes). Try again in a few minutes.", GOLD), private=True)
+    except discord.HTTPException:
+        await reply(ctx, make_embed("❌ Couldn't rename", "Discord didn't accept the rename. Try again in a few minutes.", RED), private=True)
         return
     await reply(ctx, make_embed("Priority set", TICKET_PRIORITY[level] + " **" + level.title() + "** by " + ctx.author.mention, BLUE))
     await log(ctx.guild, "🎫 Ticket priority", ctx.channel.mention + " → " + level.title() + " by " + ctx.author.mention, BLUE)
@@ -2943,7 +2954,7 @@ async def on_member_remove(member):
     joined = "<t:" + str(int(member.joined_at.timestamp())) + ":R>" if member.joined_at else "unknown"
     await log(member.guild, "📤 Member left (or was kicked/banned)",
               member.mention + " (" + str(member) + ", " + str(member.id) + ")\nJoined: " + joined
-              + "\nRoles: " + roles[:1000] + "\nMembers now: " + str(member.guild.member_count), GOLD, thumb=member.display_avatar.url)
+              + "\nRoles: " + roles[:1000] + "\nMembers now: " + str(member.guild.member_count), GOLD, thumb=member.display_avatar.url, messages=True)  # busy log: keep #logs for mod actions
 
 
 @tasks.loop(minutes=10)  # Discord only allows 2 channel renames per 10 minutes
