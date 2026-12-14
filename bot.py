@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import datetime
 import html
 import hashlib
@@ -610,16 +611,9 @@ def add_mod_case(guild, moderator, action, target=None, reason="No reason", dura
         "time": int(time.time()),
     }
     records.append(record)
-    old_next = bucket.get("next_id")
     bucket["next_id"] = case_id + 1
     if not save_json(CASE_FILE, mod_cases):
-        records.pop()
-        if old_next is None:
-            bucket.pop("next_id", None)
-        else:
-            bucket["next_id"] = old_next
-        if not records and old_next is None:
-            mod_cases.pop(guild_key, None)
+        # keep the record in memory so the next successful save persists it and its ID is never reused
         return None
     return case_id
 
@@ -1525,7 +1519,10 @@ def ticket_owner(channel):
     topic = channel.topic or ""
     match = re.search(r"(?:^|\|\s)ID:\s*(\d+)(?:$|\s)", topic)
     if not match:
-        return None
+        # topic edited by staff: still a ticket if it sits in the ticket category
+        cat = channel.category
+        in_ticket_cat = cat is not None and (cat.id == TICKET_CATEGORY_ID if TICKET_CATEGORY_ID else cat.name == TICKET_CATEGORY)
+        return name_id if in_ticket_cat else None
     topic_id = _digits(match.group(1))
     return name_id if topic_id == name_id else None
 
@@ -1587,7 +1584,7 @@ async def build_transcript(channel, closed_by):
     header = "\n".join(header_lines) + "\n"
     footer_reserve = 1500  # room for trim/history warnings and the final message count
     body_limit = max(1024, MAX_TRANSCRIPT_BYTES - len(header.encode("utf-8")) - footer_reserve)
-    entries = []
+    entries = collections.deque()
     body_bytes = 0
     complete = True
     truncated = False
@@ -1617,7 +1614,7 @@ async def build_transcript(channel, closed_by):
                 truncated = True
 
             while entries and body_bytes + len(entry_bytes) > body_limit:
-                removed = entries.pop(0)
+                removed = entries.popleft()
                 body_bytes -= len((removed + "\n").encode("utf-8"))
                 truncated = True
 
