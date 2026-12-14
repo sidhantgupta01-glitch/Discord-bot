@@ -11,6 +11,7 @@ import random
 import re
 import shutil
 import signal
+import sys
 import tempfile
 import time
 import traceback
@@ -28,13 +29,14 @@ TOKEN = os.getenv("TOKEN")  # set in .env locally, or in the host's settings
 GAME_LINK = "https://www.roblox.com/games/YOUR_GAME_ID"
 GAME_READY = "YOUR_GAME_ID" not in GAME_LINK  # link hidden until the real one is pasted above
 ROBLOX_GROUP_URL = ""  # optional: e.g. "https://www.roblox.com/communities/YOUR_GROUP_ID"
-WELCOME_CHANNEL = "bot-test"     # name of your welcome channel
+WELCOME_CHANNEL = "🌟・welcome"   # name of your welcome channel
 VERIFY_CHANNEL = "verify"        # name of your verify channel (for the welcome message link)
 AUTO_ROLE = "Member"             # role given after verifying
 STAFF_ROLE = "Staff Team 🎖️"     # role that can see tickets
 TICKET_CATEGORY = "🎫 SUPPORT"   # category tickets go in
 TICKET_CATEGORY_ID = 1575504595063677078  # support category ID
-LOG_CHANNEL = "logs"             # where moderation, ticket, and message logs are sent
+LOG_CHANNEL = "logs"             # where moderation and ticket logs are sent
+MESSAGE_LOG_CHANNEL = "message-logs"  # edit/delete logs; falls back to #logs if this channel is missing
 BOT_BACKUP_CHANNEL = "bot-backup"  # private channel for bot data backups
 NO_XP_CHANNELS = ["bot-commands"]  # channels that give no XP (tickets are skipped too)
 BOT_COMMANDS_CHANNEL_ID = 1575494378498302068
@@ -202,9 +204,9 @@ def is_staff(member):
     return bool(staff and staff in member.roles)
 
 
-async def log(guild, title, text, color=None, file=None, files=None, thumb=None):
-    """Post an entry in the mod-logs channel (if it exists)."""
-    channel = find_channel(guild, LOG_CHANNEL_ID, LOG_CHANNEL)
+async def log(guild, title, text, color=None, file=None, files=None, thumb=None, messages=False):
+    """Post an entry in the mod-logs channel (if it exists). messages=True: edit/delete logs go to #message-logs."""
+    channel = (messages and find_channel(guild, None, MESSAGE_LOG_CHANNEL)) or find_channel(guild, LOG_CHANNEL_ID, LOG_CHANNEL)
     if channel is None:
         return False
     try:
@@ -385,6 +387,7 @@ HELP = {
     ],
     "🎫 Staff": [
         ("add", "Add a member to this ticket"),
+        ("priority", "Set a ticket's priority (staff)"),
         ("remove", "Remove a member from this ticket"),
     ],
     "⚙️ Admin": [
@@ -810,14 +813,16 @@ async def kick(ctx, member: discord.Member, *, reason: str = "No reason"):
 @commands.guild_only()
 @commands.has_permissions(ban_members=True)
 @discord.app_commands.default_permissions(ban_members=True)
-async def ban(ctx, member: discord.Member, *, reason: str = "No reason"):
+async def ban(ctx, member: discord.User, *, reason: str = "No reason"):
+    """Also bans people who already left: pick them or paste their user ID."""
     reason = reason[:400]  # Discord limit is 512
-    problem = can_punish(ctx, member)
+    member = ctx.guild.get_member(member.id) or member
+    problem = can_punish(ctx, member) if isinstance(member, discord.Member) else ("You can't do that to yourself." if member.id == ctx.author.id else None)
     if problem:
         await reply(ctx, make_embed("❌ Can't ban", problem, RED), private=True)
         return
     try:
-        await member.ban(reason=str(ctx.author) + ": " + reason)
+        await ctx.guild.ban(member, reason=str(ctx.author) + ": " + reason)
     except discord.Forbidden:
         await reply(ctx, make_embed("❌ Missing permission", "I don't have permission to ban members.", RED), private=True)
         return
@@ -1461,6 +1466,29 @@ TICKET_TYPES = {
 }
 
 
+TICKET_PRIORITY = {"high": "🔴", "medium": "🟡", "low": "🟢"}  # shown at the front of the ticket channel name
+TICKET_DEFAULT_PRIORITY = {"report": "high", "bug": "medium", "appeal": "medium", "help": "low"}
+CATEGORY_CHANNEL_LIMIT = 50  # Discord's max channels per category
+
+
+def ticket_base_name(name):
+    """'🔴ticket-123' -> 'ticket-123'."""
+    for emoji in TICKET_PRIORITY.values():
+        if name.startswith(emoji):
+            return name[len(emoji):]
+    return name
+
+
+def is_ticket_category(guild, category):
+    """The support category, or its overflow '<name> 2' copy."""
+    main = ticket_category(guild)
+    return category is not None and main is not None and category.id in (main.id, getattr(overflow_category(guild, main), "id", None))
+
+
+def overflow_category(guild, main):
+    return discord.utils.get(guild.categories, name=main.name + " 2")
+
+
 def _digits(text):
     text = text.strip()
     return int(text) if text.isascii() and text.isdigit() else None
@@ -1494,18 +1522,23 @@ def ticket_owner(channel):
     topic. This means renaming or moving the support category does not make existing
     tickets invisible to duplicate prevention, /add, /remove, or XP exclusion.
     """
-    if not isinstance(channel, discord.TextChannel) or not channel.name.startswith("ticket-"):
+    name = ticket_base_name(channel.name) if isinstance(channel, discord.TextChannel) else ""
+    if not name.startswith("ticket-"):
         return None
-    name_id = _digits(channel.name[7:])
+    name_id = _digits(name[7:])
     if name_id is None:
         return None
     topic = channel.topic or ""
     match = re.search(r"(?:^|\|\s)ID:\s*(\d+)(?:$|\s)", topic)
     if not match:
         # topic edited by staff: still a ticket if it sits in the ticket category
-        cat = channel.category
-        in_ticket_cat = cat is not None and (cat.id == TICKET_CATEGORY_ID if TICKET_CATEGORY_ID else cat.name == TICKET_CATEGORY)
-        return name_id if in_ticket_cat else None
+        cat = channel.category  # no ticket_category() here: it calls ticket_owner (recursion)
+        main = TICKET_CATEGORY_ID if TICKET_CATEGORY_ID else None
+        in_cat = cat is not None and (cat.id == main if main else cat.name == TICKET_CATEGORY or cat.name == TICKET_CATEGORY + " 2")
+        if cat is not None and main and not in_cat:
+            parent = channel.guild.get_channel(main)
+            in_cat = parent is not None and cat.name == parent.name + " 2"
+        return name_id if in_cat else None
     topic_id = _digits(match.group(1))
     return name_id if topic_id == name_id else None
 
@@ -1518,11 +1551,11 @@ async def audit_ticket_channels(guild):
         configured = ("ID " + str(TICKET_CATEGORY_ID)) if TICKET_CATEGORY_ID else repr(TICKET_CATEGORY)
         problems.append("Configured support category was not found (" + configured + "). New tickets will be disabled until it is fixed.")
     for channel in guild.text_channels:
-        looks_like_ticket = channel.name.startswith("ticket-")
+        looks_like_ticket = ticket_base_name(channel.name).startswith("ticket-")
         owner_id = ticket_owner(channel)
         if looks_like_ticket and owner_id is None:
             problems.append(channel.mention + " looks like a ticket but its name/topic owner IDs are missing or inconsistent.")
-        elif owner_id is not None and category is not None and channel.category_id != category.id:
+        elif owner_id is not None and category is not None and not is_ticket_category(guild, channel.category):
             problems.append(channel.mention + " is a valid ticket for <@" + str(owner_id) + "> but is outside the configured support category.")
     if problems:
         summary = "Startup ticket audit found " + str(len(problems)) + " item(s):\n" + "\n".join("• " + item for item in problems[:15])
@@ -1821,7 +1854,8 @@ async def create_ticket(interaction, guild, user, category_key, roblox_user, det
         return
 
     label = TICKET_TYPES.get(category_key, ("🎫 Support", ""))[0]
-    name = "ticket-" + str(user.id)
+    priority = TICKET_DEFAULT_PRIORITY.get(category_key, "low")
+    name = TICKET_PRIORITY[priority] + "ticket-" + str(user.id)
 
     # only the user, staff, and the bot can see the channel
     perms = {
@@ -1836,6 +1870,14 @@ async def create_ticket(interaction, guild, user, category_key, roblox_user, det
             configured = ("ID " + str(TICKET_CATEGORY_ID)) if TICKET_CATEGORY_ID else "**" + TICKET_CATEGORY + "**"
             await fail("❌ Support category not found", "I couldn't find the configured support category " + configured + ". I did not create a new category. Ask an admin to restore the category or update TICKET_CATEGORY_ID.")
             return
+        if len(category.channels) >= CATEGORY_CHANNEL_LIMIT:  # full: use '<name> 2', made on first need
+            extra = overflow_category(guild, category)
+            if extra is None:
+                extra = await guild.create_category(category.name + " 2", overwrites=category.overwrites, position=category.position + 1, reason="Support category full")
+            if len(extra.channels) >= CATEGORY_CHANNEL_LIMIT:
+                await fail("❌ Tickets full", "All " + str(CATEGORY_CHANNEL_LIMIT * 2) + " ticket slots are in use. Try again soon.")
+                return
+            category = extra
         topic = (label + " | Ticket for " + str(user) + " | ID: " + str(user.id))[:1024]
         channel = await guild.create_text_channel(name, category=category, overwrites=perms, topic=topic)
     except discord.Forbidden:
@@ -1850,6 +1892,7 @@ async def create_ticket(interaction, guild, user, category_key, roblox_user, det
         "Hi " + user.mention + "! Staff will reply soon.\nClick **Close Ticket** when you're done.",
     )
     embed.add_field(name="Opened by", value=user.mention, inline=True)
+    embed.add_field(name="Priority", value=TICKET_PRIORITY[priority] + " " + priority.title(), inline=True)
     if roblox_user:
         embed.add_field(name="Roblox Username", value=roblox_user, inline=True)
     embed.add_field(name="Details", value=details[:1024], inline=False)
@@ -1945,6 +1988,29 @@ class TicketView(SafeView):
             ephemeral=True,
         )
         view.interaction = interaction
+
+
+@bot.hybrid_command(description="Set this ticket's priority (staff)")
+@commands.guild_only()
+@discord.app_commands.choices(level=[discord.app_commands.Choice(name=k.title(), value=k) for k in TICKET_PRIORITY])
+async def priority(ctx, level: str):
+    level = level.lower()
+    if ticket_owner(ctx.channel) is None:
+        await reply(ctx, make_embed("❌ Not a ticket", "Use this command inside a ticket channel.", RED), private=True)
+        return
+    if not is_staff(ctx.author):
+        await reply(ctx, make_embed("❌ Not allowed", "Only Staff or admins can set ticket priority.", RED), private=True)
+        return
+    if level not in TICKET_PRIORITY:
+        await reply(ctx, make_embed("❌ Unknown priority", "Use high, medium or low.", RED), private=True)
+        return
+    try:
+        await ctx.channel.edit(name=TICKET_PRIORITY[level] + ticket_base_name(ctx.channel.name))
+    except discord.HTTPException:  # Discord allows only 2 renames per channel every 10 minutes
+        await reply(ctx, make_embed("⏳ Try later", "Discord limits channel renames (2 per 10 minutes). Try again in a few minutes.", GOLD), private=True)
+        return
+    await reply(ctx, make_embed("Priority set", TICKET_PRIORITY[level] + " **" + level.title() + "** by " + ctx.author.mention, BLUE))
+    await log(ctx.guild, "🎫 Ticket priority", ctx.channel.mention + " → " + level.title() + " by " + ctx.author.mention, BLUE)
 
 
 @bot.hybrid_command(description="Add a member to this ticket (staff)")
@@ -2189,7 +2255,7 @@ def clean_levels(raw):
             row = {"xp": xp, "level": lvl}
             for k in ("last", "game_start", "game_xp"):  # cooldown / game-limit timers
                 v = d.get(k, 0)
-                row[k] = v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+                row[k] = max(0, v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
             if (
                 isinstance(xp, int) and not isinstance(xp, bool)
                 and isinstance(lvl, int) and not isinstance(lvl, bool)
@@ -2345,6 +2411,9 @@ async def scam_check(message):
         await message.delete()
     except discord.HTTPException:
         bot_deleted.discard(message.id)
+        await log(message.guild, "⚠️ Scam link NOT removed", message.author.mention + " in " + message.channel.mention
+                  + " · [jump](" + message.jump_url + ")\nReason: " + reason + "\nI couldn't delete it (missing Manage Messages?). Remove it by hand.", RED)
+        return False
     try:
         await message.channel.send(
             embed=make_embed("🛡️ Link removed", message.author.mention + ", suspicious/scam links aren't allowed here.", RED),
@@ -2804,8 +2873,7 @@ async def on_raw_message_delete(payload):
     guild = payload.guild_id and bot.get_guild(payload.guild_id)
     if not guild:
         return
-    log_channel = find_channel(guild, LOG_CHANNEL_ID, LOG_CHANNEL)
-    if log_channel and payload.channel_id == log_channel.id:
+    if payload.channel_id in quiet_channel_ids(guild):
         return
     where = "<#" + str(payload.channel_id) + ">"
     msg = payload.cached_message
@@ -2814,14 +2882,14 @@ async def on_raw_message_delete(payload):
     text = "By " + msg.author.mention + " (" + str(msg.author.id) + ") in " + where + "\n" + quote(msg.content)
     if msg.attachments:
         text += "\nAttachments: " + ", ".join(a.filename for a in msg.attachments)[:500]
-    await log(guild, "🗑️ Message deleted", text, RED, thumb=msg.author.display_avatar.url)
+    await log(guild, "🗑️ Message deleted", text, RED, thumb=msg.author.display_avatar.url, messages=True)
 
 
 @bot.event
 async def on_raw_bulk_message_delete(payload):
     """/clear and other bulk deletes: every remembered message goes to the log as a .txt file."""
     guild = payload.guild_id and bot.get_guild(payload.guild_id)
-    if not guild:
+    if not guild or payload.channel_id in quiet_channel_ids(guild):
         return
     msgs = sorted(payload.cached_messages, key=lambda m: m.created_at)
     lines = [m.created_at.strftime("%Y-%m-%d %H:%M UTC") + " | " + str(m.author) + " (" + str(m.author.id) + "): " + m.content
@@ -2846,9 +2914,15 @@ async def on_raw_bulk_message_delete(payload):
     if skipped:
         text += "\n" + str(skipped) + " file(s) too big or already gone, not re-uploaded."
     files = [discord.File(io.BytesIO(txt), filename="deleted-messages.txt")] if lines else []
-    if not await log(guild, "🗑️ Messages bulk-deleted", text, RED, files=(files + saved) or None) and saved:
+    if not await log(guild, "🗑️ Messages bulk-deleted", text, RED, files=(files + saved) or None, messages=True) and saved:
         await log(guild, "🗑️ Messages bulk-deleted", text + "\nCouldn't re-upload the deleted files.", RED,
-                  file=discord.File(io.BytesIO(txt), filename="deleted-messages.txt") if lines else None)  # first File is closed after send
+                  file=discord.File(io.BytesIO(txt), filename="deleted-messages.txt") if lines else None, messages=True)  # first File is closed after send
+
+
+def quiet_channel_ids(guild):
+    """Log and backup channels: deletes there are never re-posted (backups hold private data)."""
+    return {c.id for c in (find_channel(guild, LOG_CHANNEL_ID, LOG_CHANNEL), find_channel(guild, None, MESSAGE_LOG_CHANNEL),
+                           find_channel(guild, BOT_BACKUP_CHANNEL_ID, BOT_BACKUP_CHANNEL)) if c}
 
 
 async def log_edit(before, after):
@@ -2856,7 +2930,7 @@ async def log_edit(before, after):
         return
     await log(after.guild, "✏️ Message edited",
               "By " + after.author.mention + " in " + after.channel.mention + " · [jump](" + after.jump_url + ")"
-              + "\n**Before**" + quote(before.content, 1000) + "\n**After**" + quote(after.content, 1000), BLUE)
+              + "\n**Before**" + quote(before.content, 1000) + "\n**After**" + quote(after.content, 1000), BLUE, messages=True)
 
 
 # ---------- MEMBER LEAVE / COUNT ----------
@@ -2954,19 +3028,24 @@ async def create_backup(channel, *, manual=False):
         return not warnings
     except (discord.HTTPException, OSError) as e:
         print("WARNING: backup upload failed -", repr(e))
+        await log(channel.guild, "⚠️ Backup failed", "Upload failed: " + str(e)[:300] + "\n(If it says too large, the data files outgrew Discord's upload limit.)", RED)
         return False
 
 
 @tasks.loop(time=datetime.time(hour=0, tzinfo=datetime.timezone.utc))
 async def daily_backup():
+    channel = None
     try:
         channel = backup_channel_for_bot()
         if channel is None:
             print("WARNING: daily backup channel not found in the configured server")
             return
-        await create_backup(channel)
-    except Exception:
+        if not await create_backup(channel):
+            await log(channel.guild, "⚠️ Daily backup had problems", "Check the latest message in " + channel.mention + " and its manifest.", GOLD)
+    except Exception as e:
         logging.exception("daily_backup failed")
+        if channel is not None:
+            await log(channel.guild, "⚠️ Daily backup crashed", repr(e)[:300], RED)
 
 
 @bot.hybrid_command(name="backup", description="Create an immediate backup of bot data (bot owner only)")
@@ -3085,7 +3164,9 @@ async def backup_restore(ctx, confirm: bool = False):
     await reply(ctx, make_embed(
         "✅ Restore completed",
         "Restored " + str(len(written)) + " data files from backup <t:" + str(int(message.created_at.timestamp())) + ":R>. "
-        "Current files were preserved as `.pre-restore-" + stamp + "`. **Restart the bot now** so all restored data is loaded into memory.", GREEN), private=True)
+        "Current files were preserved as `.pre-restore-" + stamp + "`. Restarting myself now to load it.", GREEN), private=True)
+    print("Restore done - restarting the bot process")
+    os.execv(sys.executable, [sys.executable] + sys.argv)  # same process restarts in place; host doesn't need to do anything
 
 
 
@@ -3421,6 +3502,9 @@ async def end_giveaway(mid):
         guild = bot.get_guild(g["guild"])
         channel = guild and guild.get_channel_or_thread(g["channel"])
         if not channel:
+            print("WARNING: giveaway", mid, "ended but its server/channel is gone")
+            if guild:
+                await log(guild, "⚠️ Giveaway lost", "Giveaway for **" + g["prize"] + "** ended but its channel was deleted, so no winner was drawn.", GOLD)
             return
         people = [m for m in (guild.get_member(uid) for uid in g["entrants"]) if m]  # only people still in the server
         winners = random.SystemRandom().sample(people, min(g["winners"], len(people)))
