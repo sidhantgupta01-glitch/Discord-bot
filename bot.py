@@ -1267,19 +1267,8 @@ class VerifyView(SafeView):
 
     @discord.ui.button(label="Verify", emoji="✅", style=discord.ButtonStyle.green, custom_id="verify")
     async def verify(self, interaction, button):
-        role = find_role(interaction.guild, AUTO_ROLE_ID, AUTO_ROLE)
-        if role is None:
-            await interaction.response.send_message(embed=make_embed("❌ Error", "The " + AUTO_ROLE + " role doesn't exist. Tell an admin.", RED), ephemeral=True)
-            return
-        if role in interaction.user.roles:
-            await interaction.response.send_message(embed=make_embed("✅ Already verified", "You already have access.", GREEN), ephemeral=True)
-            return
-        try:
-            await interaction.user.add_roles(role, reason="Verified")
-        except discord.Forbidden:
-            await interaction.response.send_message(embed=make_embed("❌ Error", "My role is below " + AUTO_ROLE + ". Tell an admin to move my role higher.", RED), ephemeral=True)
-            return
-        await interaction.response.send_message(embed=make_embed("🎉 Verified!", "Welcome! You can now see the whole server.", GREEN), ephemeral=True)
+        # Old panels: Bloxlink gives Member now, so send people there instead of granting it here.
+        await interaction.response.send_message(embed=make_embed("✅ Verify", "Link your Roblox account here: https://blox.link/verify/" + str(interaction.guild.id), GREEN), ephemeral=True)
 
 
 @bot.hybrid_command(description="Post the verify button (admin)")
@@ -1291,14 +1280,17 @@ async def verifypanel(ctx):
         await ctx.defer(ephemeral=True)
     embed = make_embed(
         "✅ Verification",
-        "Welcome to **" + ctx.guild.name + "**!\n\nClick **Verify** below to unlock the server.",
+        "Welcome to **" + ctx.guild.name + "**!\n\nClick **Verify** below and link your Roblox account to unlock the server.",
         GREEN,
     )
     if ctx.guild.icon:
-        embed.set_thumbnail(url=ctx.guild.icon.url)
+        embed.set_image(url=ctx.guild.icon.with_size(1024).url)
+    # Bloxlink gives the Member role; a link button needs no add_view.
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label="Verify", emoji="✅", url="https://blox.link/verify/" + str(ctx.guild.id)))
     await remove_old_panel(ctx.channel, embed.title)
     try:
-        await ctx.channel.send(embed=embed, view=VerifyView())
+        await ctx.channel.send(embed=embed, view=view)
     except discord.HTTPException:
         await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
         return
