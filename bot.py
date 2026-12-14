@@ -2102,7 +2102,7 @@ GAME_PANEL = [  # (title, text, image file in gamepanel/) — copied from the de
     (GAME_PANEL_TITLE,
      "Welcome to HERO RUSH!\n\nEnter the battlefield, choose your favorite superhero, and compete against other players in fast-paced PvP combat. "
      "Every character has a unique set of abilities, so learn your moves, master your combos, and defeat the opposing team.\n\n"
-     "⚔️ GAME MODES\n• 1v1 — Face off against another player.\n• 2v2 — Team up with a partner.\n• 3v3 — Fight alongside your team.",
+     "### ⚔️ GAME MODES\n• 1v1 — Face off against another player.\n• 2v2 — Team up with a partner.\n• 3v3 — Fight alongside your team.",
      "guide.png"),
     ("🦸 CHOOSE YOUR HERO",
      "Before entering the battlefield, select your superhero!\n\nEvery character has a unique set of abilities, attacks, and fighting styles.\n\n"
@@ -2110,8 +2110,8 @@ GAME_PANEL = [  # (title, text, image file in gamepanel/) — copied from the de
      "heroes.png"),
     ("⚔️ COMBAT CONTROLS",
      "Learn the controls and unleash your hero's abilities in battle!\n\n"
-     "🥊 BASIC ATTACK\nLEFT CLICK — Punch opponents with your primary close-range attack.\nExample: Black Panther's slash. (Image 1)\n"
-     "⚡ HERO ABILITIES\n[1] — Repulsor Blast\n[2] — Micro-Missiles\n[3] — Unibeam (Image 2 - Iron Man example)\n"
+     "### 🥊 BASIC ATTACK\nLEFT CLICK — Punch opponents with your primary close-range attack.\nExample: Black Panther's slash. (Image 1)\n"
+     "### ⚡ HERO ABILITIES\n[1] — Repulsor Blast\n[2] — Micro-Missiles\n[3] — Unibeam (Image 2 - Iron Man example)\n"
      "[E] — Character specific ability.\nFor example: AI Lock is available for Iron Man. Helps his missiles lock onto and home in on enemies.\n\n"
      "Other heroes may have different special abilities or no equivalent ability.\n\n"
      "Every hero has a unique set of attacks and abilities. Learn your character's moveset and master your fighting style!\n\n"
@@ -2120,13 +2120,13 @@ GAME_PANEL = [  # (title, text, image file in gamepanel/) — copied from the de
     (None, "[3] Iron Man Unibeam example:", "unibeam.webp"),
     ("💨 MOBILITY GUIDE",
      "Movement is essential for dodging attacks, chasing opponents, and navigating the battlefield.\n\n"
-     "🏃 DODGE\n[C] — Perform a quick dash in your direction of movement to evade attacks or close the distance between you and your opponent.\n\n"
-     "✈️ FLIGHT\nCertain characters have special abilities such as flight.\nExample: Iron Man — [DOUBLE SPACE] Double-jump to take flight and move through the air.\n\n"
+     "### 🏃 DODGE\n[C] — Perform a quick dash in your direction of movement to evade attacks or close the distance between you and your opponent.\n\n"
+     "### ✈️ FLIGHT\nCertain characters have special abilities such as flight.\nExample: Iron Man — [DOUBLE SPACE] Double-jump to take flight and move through the air.\n\n"
      "Master your movement to avoid enemy attacks and gain the advantage in battle!",
      "mobility.png"),
     ("🌩️ THE STORM",
      "The storm begins closing in after 3 minutes of gameplay!\n\nPlayers must stay within the safe zone as the storm approaches.\n\n"
-     "⚠️ WATCH YOUR POSITION\nAvoid getting caught outside the safe zone and keep track of the storm as the match progresses.\n\n"
+     "### ⚠️ WATCH YOUR POSITION\nAvoid getting caught outside the safe zone and keep track of the storm as the match progresses.\n\n"
      "Stay inside the safe area to avoid the storm and keep fighting!",
      "storm.webp"),
 ]
