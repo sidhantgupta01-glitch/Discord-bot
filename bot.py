@@ -388,6 +388,7 @@ HELP = {
     "🎫 Staff": [
         ("add", "Add a member to this ticket"),
         ("priority", "Set a ticket's priority (staff)"),
+        ("tickets", "Count open tickets by priority"),
         ("remove", "Remove a member from this ticket"),
     ],
     "⚙️ Admin": [
@@ -1988,6 +1989,28 @@ class TicketView(SafeView):
             ephemeral=True,
         )
         view.interaction = interaction
+
+
+@bot.hybrid_command(name="tickets", description="Count open tickets by priority (staff)")
+@commands.guild_only()
+async def tickets(ctx):
+    if not is_staff(ctx.author):
+        await reply(ctx, make_embed("❌ Not allowed", "Only Staff or admins can see the ticket list.", RED), private=True)
+        return
+    groups = {level: [] for level in TICKET_PRIORITY}
+    groups["none"] = []  # tickets opened before priorities existed
+    for channel in ctx.guild.text_channels:
+        if ticket_owner(channel) is not None:
+            level = next((k for k, e in TICKET_PRIORITY.items() if channel.name.startswith(e)), "none")
+            groups[level].append(channel.mention)
+    total = sum(len(v) for v in groups.values())
+    embed = make_embed("🎫 Open tickets: " + str(total), "" if total else "No open tickets. 🎉", BLUE)
+    for level, chans in groups.items():
+        if chans:
+            name = (TICKET_PRIORITY[level] + " " + level.title()) if level in TICKET_PRIORITY else "⚪ No priority"
+            text = " ".join(chans)
+            embed.add_field(name=name + " (" + str(len(chans)) + ")", value=text if len(text) <= 1024 else text[:1000].rsplit(" ", 1)[0] + " …", inline=False)
+    await reply(ctx, embed, private=True)
 
 
 priority_renames = {}  # channel id -> recent rename times
