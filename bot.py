@@ -150,9 +150,14 @@ def load_json(path, create_if_missing=False):
     return data
 
 
+restore_done = False  # after /backup-restore, memory is stale: block saves until restart
+
+
 def save_json(path, data):
     """Save safely: temp file -> fsync -> swap in. Keeps the last good file as .bak.
     Returns True if saved, False if not (the old file is left untouched)."""
+    if restore_done:
+        return False
     folder = os.path.dirname(os.path.abspath(path))
     tmp = None
     try:
@@ -1719,8 +1724,9 @@ class ConfirmCloseView(SafeView):
             # don't upload the same transcript again on the next close attempt.
             log_channel = find_channel(interaction.guild, LOG_CHANNEL_ID, LOG_CHANNEL)
             channel_key = str(interaction.channel.id)
-            already_delivered = channel_key in ticket_transcript_deliveries
-            if not already_delivered and log_channel is not None:
+            redo = ticket_transcript_deliveries.get(channel_key) == "redo"
+            already_delivered = channel_key in ticket_transcript_deliveries and not redo
+            if not already_delivered and not redo and log_channel is not None:
                 # Fallback if the process stopped between Discord upload and local state save.
                 try:
                     async for previous in log_channel.history(limit=200):
@@ -1753,12 +1759,16 @@ class ConfirmCloseView(SafeView):
             except discord.NotFound:
                 return  # already deleted
             except discord.Forbidden:
+                ticket_transcript_deliveries[channel_key] = "redo"  # re-upload next close: chat may continue
+                save_json(TICKET_DELIVERIES_FILE, ticket_transcript_deliveries)
                 try:
                     await interaction.followup.send(embed=make_embed("❌ Missing permission", "I can't delete this channel. Give me **Manage Channels**, then click **Close Ticket** again.", RED), ephemeral=True)
                 except discord.HTTPException:
                     pass
                 return
             except discord.HTTPException:
+                ticket_transcript_deliveries[channel_key] = "redo"  # re-upload next close: chat may continue
+                save_json(TICKET_DELIVERIES_FILE, ticket_transcript_deliveries)
                 try:
                     await interaction.followup.send(embed=make_embed("❌ Couldn't close", "Discord had a problem. Click **Close Ticket** again to retry.", RED), ephemeral=True)
                 except discord.HTTPException:
@@ -2936,11 +2946,6 @@ async def log_edit(before, after):
 
 # ---------- MEMBER LEAVE / COUNT ----------
 MEMBER_COUNT_PREFIX = "📈・Members: "
-MEMBER_COUNT_CHANNEL_ID = 1579890599799033866
-MEMBER_COUNT_GUILD_ID = 1575494377885798491
-MEMBER_COUNT_CATEGORY_ID = 1579890433646133309
-_member_count_warning_sent = False
-_member_count_updates_paused = False
 
 
 @bot.event
@@ -2954,118 +2959,16 @@ async def on_member_remove(member):
 
 @tasks.loop(minutes=10)  # Discord only allows 2 channel renames per 10 minutes
 async def update_member_count():
-    global _member_count_warning_sent, _member_count_updates_paused
-    if _member_count_updates_paused:
-        return
+    # finds the voice channel by name, so no channel ID needed
     try:
-        guild = bot.get_guild(MEMBER_COUNT_GUILD_ID)
-        if guild is None:
-            if not _member_count_warning_sent:
-                print(
-                    "WARNING: member-count server not found.",
-                    "Expected guild:", MEMBER_COUNT_GUILD_ID,
-                    "Bot user:", getattr(bot.user, "id", None),
-                )
-                _member_count_warning_sent = True
-            return
-        
-        # Fetch from Discord instead of trusting a possibly stale cached channel
-        # object. This also verifies that the bot can currently resolve this ID.
-        try:
-            channel = await bot.fetch_channel(MEMBER_COUNT_CHANNEL_ID)
-        except discord.Forbidden as e:
-            if not _member_count_warning_sent:
-                print(
-                    "WARNING: Discord refused to let the bot fetch the member-count channel.",
-                    "Expected guild:", MEMBER_COUNT_GUILD_ID,
-                    "Expected category:", MEMBER_COUNT_CATEGORY_ID,
-                    "Channel:", MEMBER_COUNT_CHANNEL_ID,
-                    "Bot:", getattr(bot.user, "id", None),
-                    "API error:", repr(e),
-                )
-                _member_count_warning_sent = True
-            _member_count_updates_paused = True
-            return
-        except discord.NotFound as e:
-            if not _member_count_warning_sent:
-                print(
-                    "WARNING: member-count channel ID does not exist or is not available to this bot.",
-                    "Expected guild:", MEMBER_COUNT_GUILD_ID,
-                    "Expected category:", MEMBER_COUNT_CATEGORY_ID,
-                    "Channel:", MEMBER_COUNT_CHANNEL_ID,
-                    "API error:", repr(e),
-                )
-                _member_count_warning_sent = True
-            _member_count_updates_paused = True
-            return
-
-        if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
-            if not _member_count_warning_sent:
-                print(
-                    "WARNING: configured member-count channel is not a voice/stage channel.",
-                    "Resolved type:", type(channel).__name__,
-                    "Channel ID:", getattr(channel, "id", None),
-                )
-                _member_count_warning_sent = True
-            _member_count_updates_paused = True
-            return
-
-        actual_guild_id = channel.guild.id
-        actual_category_id = channel.category_id
-        me = channel.guild.me
-        permissions = channel.permissions_for(me) if me is not None else None
-        if actual_guild_id != MEMBER_COUNT_GUILD_ID:
-            if not _member_count_warning_sent:
-                print(
-                    "WARNING: member-count channel resolved in the wrong guild.",
-                    "Expected guild:", MEMBER_COUNT_GUILD_ID,
-                    "Actual guild:", actual_guild_id,
-                    "Channel:", channel.id,
-                )
-                _member_count_warning_sent = True
-            _member_count_updates_paused = True
-            return
-
-        if actual_category_id != MEMBER_COUNT_CATEGORY_ID:
-            print(
-                "WARNING: member-count channel parent category differs from configuration.",
-                "Expected category:", MEMBER_COUNT_CATEGORY_ID,
-                "Actual category:", actual_category_id,
-                "Channel:", channel.id,
-            )
-
-        count = guild.member_count
-        if count is None:
-            count = len(guild.members)
-        name = MEMBER_COUNT_PREFIX + str(count)
-        if channel.name != name:
-            try:
-                await channel.edit(name=name, reason="Update live server member count")
-                print("Updated member-count channel:", name)
-            except discord.Forbidden as e:
-                if not _member_count_warning_sent:
-                    bot_roles = []
-                    if me is not None:
-                        bot_roles = [f"{role.name} ({role.id})" for role in me.roles]
-                    print(
-                        "WARNING: Discord denied the member-count channel rename.",
-                        "Guild ID:", actual_guild_id,
-                        "Channel ID:", channel.id,
-                        "Channel name:", channel.name,
-                        "Channel type:", type(channel).__name__,
-                        "Expected category ID:", MEMBER_COUNT_CATEGORY_ID,
-                        "Actual category ID:", actual_category_id,
-                        "Bot ID:", getattr(bot.user, "id", None),
-                        "Cached view_channel:", getattr(permissions, "view_channel", None),
-                        "Cached manage_channels:", getattr(permissions, "manage_channels", None),
-                        "Bot roles:", bot_roles,
-                        "API error:", repr(e),
-                    )
-                    _member_count_warning_sent = True
-                _member_count_updates_paused = True
-            except discord.HTTPException as e:
-                # Do not permanently pause on rate limits or transient API errors.
-                print("WARNING: temporary member-count channel rename failure -", repr(e))
+        for guild in bot.guilds:
+            channel = next((c for c in guild.voice_channels if c.name.startswith(MEMBER_COUNT_PREFIX)), None)
+            name = MEMBER_COUNT_PREFIX + str(guild.member_count)
+            if channel and channel.name != name:
+                try:
+                    await channel.edit(name=name, reason="Member count")
+                except discord.HTTPException as e:
+                    print("WARNING: couldn't rename the member count channel -", repr(e))
     except Exception:  # an error would stop tasks.loop for good
         logging.exception("update_member_count failed")
 
@@ -3182,6 +3085,8 @@ async def backup_restore(ctx, confirm: bool = False):
 
     selected = None
     async for message in channel.history(limit=100):
+        if message.author != bot.user:
+            continue
         manifest_attachment = next((a for a in message.attachments if a.filename == BACKUP_MANIFEST), None)
         if manifest_attachment:
             try:
@@ -3260,6 +3165,8 @@ async def backup_restore(ctx, confirm: bool = False):
         await reply(ctx, make_embed("❌ Restore failed", "A file write failed: " + str(e)[:300] + ". I attempted to roll back any files already replaced; check the bot host before restarting.", RED), private=True)
         return
 
+    global restore_done
+    restore_done = True
     await reply(ctx, make_embed(
         "✅ Restore completed",
         "Restored " + str(len(written)) + " data files from backup <t:" + str(int(message.created_at.timestamp())) + ":R>. "
