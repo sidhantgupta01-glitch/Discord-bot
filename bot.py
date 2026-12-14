@@ -393,7 +393,6 @@ HELP = {
         ("rolespanel", "Post the ping-role buttons"),
         ("ticketpanel", "Post the ticket button"),
         ("rules", "Post the server rules"),
-        ("infopanel", "Post the server info panel"),
         ("gamepanel", "Post the game info panel"),
         ("giveaway", "Start a giveaway"),
         ("endgiveaway", "End a giveaway early"),
@@ -2088,92 +2087,6 @@ async def rules(ctx):
 
 
 # ---------- SERVER & GAME INFO PANELS ----------
-class ServerInfoView(SafeView):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="Level Roles", emoji="⭐", style=discord.ButtonStyle.blurple, custom_id="infopanel:levels")
-    async def level_roles(self, interaction, button):
-        lines = ["Earn XP by chatting and playing `/trivia` or `/guess`!\n"]
-        for lvl, role_name in sorted(LEVEL_ROLES.items()):
-            lines.append("**Level " + str(lvl) + "** → " + role_name)
-        await interaction.response.send_message(
-            embed=make_embed("⭐ Level Rewards", "\n".join(lines), GOLD),
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Bot Commands", emoji="📖", style=discord.ButtonStyle.grey, custom_id="infopanel:cmds")
-    async def quick_cmds(self, interaction, button):
-        text = (
-            "`/rank` — Check your level & XP card\n"
-            "`/leaderboard` — Top 10 active members\n"
-            "`/trivia` — Endless trivia for XP\n"
-            "`/guess` — Number guessing game\n"
-            "`/suggest` — Submit an idea\n"
-            "`/bugreport` — Report a game bug"
-        )
-        await interaction.response.send_message(
-            embed=make_embed("📖 Member Commands", text, BLUE),
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Invite Link", emoji="🔗", style=discord.ButtonStyle.green, custom_id="infopanel:invite")
-    async def invite_link(self, interaction, button):
-        try:
-            invites = await interaction.guild.invites()
-            permanent = next((i for i in invites if i.max_age == 0 and not i.revoked), None)
-            inv = permanent or await interaction.channel.create_invite(max_age=0, max_uses=0, reason="Server info panel invite")
-            await interaction.response.send_message(
-                embed=make_embed("🔗 Server Invite", "Share this link to invite friends:\n" + inv.url, GREEN),
-                ephemeral=True,
-            )
-        except discord.HTTPException:
-            await tell(interaction, "I couldn't fetch or create a server invite link.")
-
-
-def build_serverinfo_embed(guild):
-    verify_ch = find_channel(guild, VERIFY_CHANNEL_ID, VERIFY_CHANNEL)
-    suggest_ch = find_channel(guild, SUGGEST_CHANNEL_ID, SUGGEST_CHANNEL)
-    bug_ch = find_channel(guild, BUG_CHANNEL_ID, BUG_CHANNEL)
-
-    desc = (
-        LINE + "\n**WELCOME TO " + guild.name.upper() + "!**\n"
-        "Chat with the community, earn XP, join giveaways, and follow game development.\n\n"
-        "**🚀 Quick Start**\n"
-        "• **Verify:** " + (verify_ch.mention if verify_ch else "#" + VERIFY_CHANNEL) + " — Unlock all channels\n"
-        "• **Suggestions:** " + (suggest_ch.mention if suggest_ch else "#" + SUGGEST_CHANNEL) + " — Pitch ideas & vote\n"
-        "• **Bug Reports:** " + (bug_ch.mention if bug_ch else "#" + BUG_CHANNEL) + " — Report glitches to devs\n"
-        "• **Support:** Open a ticket in **" + TICKET_CATEGORY + "** (don't DM staff for help)"
-    )
-
-    embed = make_embed("ℹ️ " + guild.name + " — Server Info", desc, BLUE)
-    if guild.icon:
-        embed.set_thumbnail(url=guild.icon.url)
-    if guild.owner:
-        embed.add_field(name="👑 Owner", value=guild.owner.mention, inline=True)
-    embed.add_field(name="👥 Members", value=str(guild.member_count), inline=True)
-    embed.add_field(name="📅 Created", value="<t:" + str(int(guild.created_at.timestamp())) + ":D>", inline=True)
-    return embed
-
-
-@bot.hybrid_command(description="Post the server info panel (admin)")
-@commands.guild_only()
-@commands.has_permissions(administrator=True)
-@discord.app_commands.default_permissions(administrator=True)
-async def infopanel(ctx):
-    if ctx.interaction:
-        await ctx.defer(ephemeral=True)
-    embed = build_serverinfo_embed(ctx.guild)
-    await remove_old_panel(ctx.channel, embed.title)
-    try:
-        await ctx.channel.send(embed=embed, view=ServerInfoView())
-    except discord.HTTPException:
-        await reply(ctx, make_embed("❌ Missing permission", "I couldn't post the panel in this channel.", RED), private=True)
-        return
-    if ctx.interaction:
-        await ctx.send("Server info panel posted.", ephemeral=True)
-
-
 class GameInfoView(SafeView):
     def __init__(self):
         super().__init__(timeout=None)
@@ -2185,35 +2098,35 @@ class GameInfoView(SafeView):
 
 GAME_PANEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gamepanel")
 GAME_PANEL_TITLE = "⚡ HERO RUSH | GAMEPLAY GUIDE"
-GAME_PANEL = [  # (title, text, image file in gamepanel/) — one embed each, same as the dev's webhook guide
+GAME_PANEL = [  # (title, text, image file in gamepanel/) — copied from the dev's webhook guide, keep spacing as is
     (GAME_PANEL_TITLE,
-     "Welcome to HERO RUSH!\nEnter the battlefield, choose your favorite superhero, and compete against other players in fast-paced PvP combat. "
+     "Welcome to HERO RUSH!\n\nEnter the battlefield, choose your favorite superhero, and compete against other players in fast-paced PvP combat. "
      "Every character has a unique set of abilities, so learn your moves, master your combos, and defeat the opposing team.\n\n"
-     "**⚔️ GAME MODES**\n• **1v1** — Face off against another player.\n• **2v2** — Team up with a partner.\n• **3v3** — Fight alongside your team.",
+     "⚔️ GAME MODES\n• 1v1 — Face off against another player.\n• 2v2 — Team up with a partner.\n• 3v3 — Fight alongside your team.",
      "guide.png"),
     ("🦸 CHOOSE YOUR HERO",
-     "Before entering the battlefield, select your superhero!\nEvery character has a unique set of abilities, attacks, and fighting styles.\n\n"
+     "Before entering the battlefield, select your superhero!\n\nEvery character has a unique set of abilities, attacks, and fighting styles.\n\n"
      "Choose your fighter and get ready for battle!",
      "heroes.png"),
     ("⚔️ COMBAT CONTROLS",
      "Learn the controls and unleash your hero's abilities in battle!\n\n"
-     "**🥊 BASIC ATTACK**\n**LEFT CLICK** — Punch opponents with your primary close-range attack.\nExample: Black Panther's slash. (Image 1)\n\n"
-     "**⚡ HERO ABILITIES**\n**[1]** — Repulsor Blast\n**[2]** — Micro-Missiles\n**[3]** — Unibeam\n(Image 2 - Iron Man example)\n"
-     "**[E]** — Character specific ability.\nFor example: AI Lock is available for Iron Man. Helps his missiles lock onto and home in on enemies.\n"
+     "🥊 BASIC ATTACK\nLEFT CLICK — Punch opponents with your primary close-range attack.\nExample: Black Panther's slash. (Image 1)\n"
+     "⚡ HERO ABILITIES\n[1] — Repulsor Blast\n[2] — Micro-Missiles\n[3] — Unibeam (Image 2 - Iron Man example)\n"
+     "[E] — Character specific ability.\nFor example: AI Lock is available for Iron Man. Helps his missiles lock onto and home in on enemies.\n\n"
      "Other heroes may have different special abilities or no equivalent ability.\n\n"
      "Every hero has a unique set of attacks and abilities. Learn your character's moveset and master your fighting style!\n\n"
-     "**[Left Click] Black Panther Slash example:**",
+     "[Left Click] Black Panther Slash example:",
      "combat.png"),
-    ("[3] Iron Man Unibeam example:", "", "unibeam.webp"),
+    (None, "[3] Iron Man Unibeam example:", "unibeam.webp"),
     ("💨 MOBILITY GUIDE",
      "Movement is essential for dodging attacks, chasing opponents, and navigating the battlefield.\n\n"
-     "**🏃 DODGE**\n**[C]** — Perform a quick dash in your direction of movement to evade attacks or close the distance between you and your opponent.\n\n"
-     "**✈️ FLIGHT**\nCertain characters have special abilities such as flight.\nExample: Iron Man — **[DOUBLE SPACE]** Double-jump to take flight and move through the air.\n\n"
+     "🏃 DODGE\n[C] — Perform a quick dash in your direction of movement to evade attacks or close the distance between you and your opponent.\n\n"
+     "✈️ FLIGHT\nCertain characters have special abilities such as flight.\nExample: Iron Man — [DOUBLE SPACE] Double-jump to take flight and move through the air.\n\n"
      "Master your movement to avoid enemy attacks and gain the advantage in battle!",
      "mobility.png"),
     ("🌩️ THE STORM",
-     "The storm begins closing in after **3 minutes** of gameplay!\nPlayers must stay within the safe zone as the storm approaches.\n\n"
-     "**⚠️ WATCH YOUR POSITION**\nAvoid getting caught outside the safe zone and keep track of the storm as the match progresses.\n\n"
+     "The storm begins closing in after 3 minutes of gameplay!\n\nPlayers must stay within the safe zone as the storm approaches.\n\n"
+     "⚠️ WATCH YOUR POSITION\nAvoid getting caught outside the safe zone and keep track of the storm as the match progresses.\n\n"
      "Stay inside the safe area to avoid the storm and keep fighting!",
      "storm.webp"),
 ]
@@ -2223,7 +2136,7 @@ def build_game_panel():
     """Returns (embeds, files). Files are re-opened each call because discord.File can only be sent once."""
     embeds, files = [], []
     for title, text, image in GAME_PANEL:
-        embed = make_embed(title, text, discord.Color.from_rgb(0, 229, 255))  # cyan, matches the dev's guide
+        embed = discord.Embed(title=title, description=text, color=discord.Color.from_rgb(0, 229, 255))  # cyan, no footer: matches the dev's guide
         embed.set_image(url="attachment://" + image)
         embeds.append(embed)
         files.append(discord.File(os.path.join(GAME_PANEL_DIR, image), filename=image))
@@ -3610,7 +3523,6 @@ async def setup_hook():
     bot.add_view(TicketView())
     bot.add_view(CloseView())
     bot.add_view(PingRolesView())
-    bot.add_view(ServerInfoView())
     bot.add_view(GameInfoView())
     bot.add_view(GiveawayView())
     for mid in list(giveaways):  # giveaways that were running before a restart
