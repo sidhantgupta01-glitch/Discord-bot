@@ -8,7 +8,7 @@ os.chdir(tempfile.mkdtemp())  # never touch the real data files
 import bot  # noqa: E402
 import discord  # noqa: E402
 
-assert len(bot.bot.tree.get_commands()) == 41
+assert len(bot.bot.tree.get_commands()) == 42
 
 # safe saves + backup + corrupt restore
 assert bot.save_json("x.json", {"a": 1}) and bot.save_json("x.json", {"a": 2})
@@ -98,3 +98,11 @@ bot.save_json = _save
 m = bot.BugModal()
 assert len(m.children) == 4 and m.upload.component.required is False
 print("ui ok")
+
+assert bot.parse_sale("Bob bought **Speed Pass** for 50 Robux") == ("Bob", "Speed Pass", 50)
+assert bot.parse_sale("Bob bought **X** for ? Robux") == ("Bob", "X", None)
+assert bot.parse_sale("hello") is None and bot.parse_sale(None) is None
+_s = bot.sales_summary([("Bob", "A", 100), ("Amy", "A", 50), ("Bob", "B", None)], 7)
+assert "**3** sales" in _s and "**150** Robux" in _s and "**105**" in _s and "unknown price" in _s and "A × 2" in _s
+assert "Top items" not in bot.sales_summary([], 1)
+print("sales ok")

@@ -3669,6 +3669,64 @@ async def endgiveaway(ctx, message_id: str = None):
     await log(ctx.guild, "🎉 Giveaway ended early", prize + "\nBy: " + ctx.author.mention)
 
 
+# ---------- ROBLOX SALES SUMMARY ----------
+SALES_CHANNEL = "sales"  # the Roblox script's webhook posts each sale here
+DEV_LEAD_ROLE = "development lead"
+SALE_RE = re.compile(r"^(.+) bought \*\*(.+)\*\* for (\d+|\?) Robux$")
+
+
+def parse_sale(text):
+    """'name bought **item** for 50 Robux' -> (name, item, 50). Price None if unknown."""
+    m = SALE_RE.match(text or "")
+    if not m:
+        return None
+    return m.group(1), m.group(2), int(m.group(3)) if m.group(3).isdigit() else None
+
+
+def sales_summary(sales, days):
+    robux = sum(p for _, _, p in sales if p)
+    items = collections.Counter(i for _, i, _ in sales).most_common(5)
+    buyers = collections.Counter(b for b, _, _ in sales).most_common(5)
+    unknown = sum(1 for _, _, p in sales if p is None)
+    text = ("**" + str(len(sales)) + "** sales in the last **" + str(days) + "** day(s)\n"
+            "💰 **" + str(robux) + "** Robux spent (you get about **" + str(int(robux * 0.7)) + "** after Roblox's 30% cut)")
+    if unknown:
+        text += "\n⚠️ " + str(unknown) + " sale(s) had an unknown price and aren't in the total"
+    if items:
+        text += "\n\n**Top items**\n" + "\n".join(n + " × " + str(c) for n, c in items)
+        text += "\n\n**Top buyers**\n" + "\n".join(n + " × " + str(c) for n, c in buyers)
+    return text
+
+
+@bot.hybrid_command(description="Summarise Roblox sales from #sales (admin / Development lead)")
+@commands.guild_only()
+async def sales(ctx, days: commands.Range[int, 1, 90] = 7):
+    if not ctx.interaction:  # prefix replies can't be private, and this shows revenue
+        await reply(ctx, make_embed("ℹ️ Use /sales", "This only works as a slash command, so the result stays private.", GOLD))
+        return
+    if not (ctx.author.guild_permissions.administrator
+            or any(r.name.lower() == DEV_LEAD_ROLE for r in ctx.author.roles)):
+        await reply(ctx, make_embed("❌ No permission", "Only admins and the Development lead can use this.", RED), private=True)
+        return
+    channel = find_channel(ctx.guild, None, SALES_CHANNEL)
+    if channel is None:
+        await reply(ctx, make_embed("❌ No #" + SALES_CHANNEL, "I can't find a text channel called #" + SALES_CHANNEL + ".", RED), private=True)
+        return
+    await ctx.defer(ephemeral=True)  # reading history can take a few seconds
+    since = discord.utils.utcnow() - datetime.timedelta(days=days)
+    found = []
+    try:
+        async for m in channel.history(after=since, limit=None):
+            if m.webhook_id and m.embeds and m.embeds[0].title == "💰 New purchase":  # webhook posts only, so typed messages can't fake sales
+                sale = parse_sale(m.embeds[0].description)
+                if sale:
+                    found.append(sale)
+    except discord.Forbidden:
+        await reply(ctx, make_embed("❌ Can't read #" + SALES_CHANNEL, "Give me View Channel and Read Message History there.", RED), private=True)
+        return
+    await reply(ctx, make_embed("📊 Roblox sales", sales_summary(found, days), GOLD), private=True)
+
+
 async def setup_hook():
     bot.add_view(VerifyView())
     bot.add_view(TicketView())
