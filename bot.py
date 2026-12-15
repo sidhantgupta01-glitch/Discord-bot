@@ -26,7 +26,7 @@ load_dotenv()  # reads .env if it exists (local testing only)
 
 # ---------- SETTINGS ----------
 TOKEN = os.getenv("TOKEN")  # set in .env locally, or in the host's settings
-GAME_LINK = "https://www.roblox.com/games/YOUR_GAME_ID"
+GAME_LINK = "https://www.roblox.com/games/107355682383859"
 GAME_READY = "YOUR_GAME_ID" not in GAME_LINK  # link hidden until the real one is pasted above
 ROBLOX_GROUP_URL = ""  # optional: e.g. "https://www.roblox.com/communities/YOUR_GROUP_ID"
 WELCOME_CHANNEL = "🌟・welcome"   # name of your welcome channel
