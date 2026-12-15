@@ -2992,8 +2992,41 @@ async def update_member_count():
                     await channel.edit(name=name, reason="Member count")
                 except discord.HTTPException as e:
                     print("WARNING: couldn't rename the member count channel -", repr(e))
+        players = await roblox_playing()
+        if players is not None:
+            for guild in bot.guilds:
+                channel = next((c for c in guild.voice_channels if c.name.startswith(PLAYING_PREFIX)), None)
+                name = PLAYING_PREFIX + str(players)
+                if channel and channel.name != name:
+                    try:
+                        await channel.edit(name=name, reason="Roblox player count")
+                    except discord.HTTPException as e:
+                        print("WARNING: couldn't rename the playing channel -", repr(e))
     except Exception:  # an error would stop tasks.loop for good
         logging.exception("update_member_count failed")
+
+
+PLAYING_PREFIX = "🎮・Playing: "
+roblox_universe = None
+
+
+async def roblox_playing():
+    """Players in the game right now, from Roblox's public API. None if unknown."""
+    global roblox_universe
+    m = re.search(r"/games/(\d+)", GAME_LINK)
+    if not m:
+        return None  # GAME_LINK not set yet
+    try:
+        session = await get_http()
+        timeout = aiohttp.ClientTimeout(total=10)
+        if roblox_universe is None:  # the link has the place ID; the player API wants the universe ID
+            async with session.get("https://apis.roblox.com/universes/v1/places/" + m.group(1) + "/universe", timeout=timeout) as r:
+                roblox_universe = (await r.json())["universeId"]
+        async with session.get("https://games.roblox.com/v1/games?universeIds=" + str(roblox_universe), timeout=timeout) as r:
+            return (await r.json())["data"][0]["playing"]
+    except Exception as e:
+        print("WARNING: couldn't get Roblox player count -", repr(e))
+        return None
 
 # ---------- DAILY BACKUP / RESTORE ----------
 BACKUP_FILES = (XP_FILE, WARN_FILE, CASE_FILE, LOCK_FILE, TRIVIA_FILE, "giveaways.json", "bug_cooldowns.json", TICKET_DELIVERIES_FILE)
